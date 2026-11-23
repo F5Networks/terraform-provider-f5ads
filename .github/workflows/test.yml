@@ -67,7 +67,7 @@ jobs:
         with:
           role-to-assume: ${{ secrets.AWS_TEST_ROLE_ARN }}
           aws-region: us-east-2
-          role-session-name: acceptance-${{ github.run_id }}
+          role-session-name: naas-tf-acctest-${{ github.run_id }}
           mask-aws-account-id: true
           output-credentials: false
           output-env-credentials: true

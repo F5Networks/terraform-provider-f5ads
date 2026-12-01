@@ -149,6 +149,9 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"private_link_service_endpoint_name": schema.StringAttribute{
 				Computed:    true,
 				Description: "AWS PrivateLink service endpoint name for a private frontend. Use as the service_name of an AWS VPC endpoint.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseNonNullStateForUnknown(),
+				},
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
@@ -336,14 +339,14 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 						Computed:    true,
 						Description: "AWS VPC ID of the deployment.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.UseStateForUnknown(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
 						},
 					},
 					"account_id": schema.StringAttribute{
 						Computed:    true,
 						Description: "AWS account ID hosting the deployment.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.UseStateForUnknown(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
 						},
 					},
 					"region": schema.StringAttribute{
@@ -536,13 +539,13 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 			depFrontendManagedPublicEndpoint.Acl = acl
 			depAwsCloudProperties.Frontend.ManagedPublicEndpoint = depFrontendManagedPublicEndpoint
 		}
-
-		depReq.CloudProperties = deployments.CreateDeploymentCloudProperties{
-			Aws: depAwsCloudProperties,
-		}
 		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
 			// Connection resources own the allowlist; keep the frontend enabled without managing it here.
 			depAwsCloudProperties.Frontend.PrivateEndpoint = &deployments.AWSPrivateEndpoint{}
+		}
+
+		depReq.CloudProperties = deployments.CreateDeploymentCloudProperties{
+			Aws: depAwsCloudProperties,
 		}
 	}
 
@@ -937,19 +940,22 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 			customerRoleArn = plan.AwsCloudProperties.Identity.CustomerRoleArn.ValueStringPointer()
 		}
 
+		var depFrontendPrivateEndpoint *deployments.AWSPrivateEndpoint
+		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
+			// Connection resources own the allowlist; omit it to preserve their entries on deployment updates.
+			depFrontendPrivateEndpoint = &deployments.AWSPrivateEndpoint{}
+		}
+
 		depUpdateReq.CloudProperties = &deployments.UpdateDeploymentCloudProperties{
 			Aws: &deployments.UpdateAWSDeploymentProperties{
 				Frontend: &deployments.UpdateAWSFrontendInfo{
 					ManagedPublicEndpoint: depFrontendManagedPublicEndpoint,
+					PrivateEndpoint:       depFrontendPrivateEndpoint,
 				},
 				Identity: &deployments.UpdateAWSIdentity{
 					CustomerRoleArn: customerRoleArn,
 				},
 			},
-		}
-		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
-			// Connection resources own the allowlist; omit it to preserve their entries on deployment updates.
-			depUpdateReq.CloudProperties.Aws.Frontend.PrivateEndpoint = &deployments.AWSPrivateEndpoint{}
 		}
 	}
 

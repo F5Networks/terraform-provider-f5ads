@@ -4,81 +4,65 @@ import (
 	"fmt"
 	"testing"
 
-	testingresource "github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-func awsUpstreamNetworkPeerConfig(nameSuffix int, peer string) string {
-	config := baseAWSPrivateDeploymentConfig(nameSuffix) + baseAWSCustomerVPCConfig(nameSuffix) + fmt.Sprintf(`
-resource "aws_vpc" "second" {
-  cidr_block = "10.2.0.0/16"
-  tags = {
-    Name = "nginxacc-vpc-second-%[1]d"
-  }
-}
-`, nameSuffix)
-	if peer != "" {
-		vpc := map[string]string{"first": "test", "second": "second"}[peer]
+func awsUpstreamNetworkPeerConfig(nameSuffix int, withPeers bool) string {
+	config := baseAWSPrivateDeploymentConfig(nameSuffix) + baseAWSCustomerVPCConfig(nameSuffix)
+	if !withPeers {
+		return config
+	}
+	for _, peer := range []string{"first", "second"} {
 		config += fmt.Sprintf(`
 resource "aws_vpc_peering_connection" %[1]q {
-  vpc_id        = aws_vpc.%[2]s.id
+  vpc_id        = aws_vpc.%[1]s.id
   peer_vpc_id   = f5ads_deployment.test.aws_cloud_properties.vpc_id
   peer_owner_id = f5ads_deployment.test.aws_cloud_properties.account_id
   tags = {
-    Name = "nginxacc-peer-%[1]s-%[3]d"
+    Name = "nginxacc-peer-%[1]s-%[2]d"
   }
 }
-`, peer, vpc, nameSuffix)
-		config += fmt.Sprintf(`
-resource "f5ads_aws_upstream_network_peer" "test" {
+
+resource "f5ads_aws_upstream_network_peer" %[1]q {
   deployment_id         = f5ads_deployment.test.id
-  peering_connection_id = aws_vpc_peering_connection.%s.id
+  peering_connection_id = aws_vpc_peering_connection.%[1]s.id
 }
-`, peer)
+`, peer, nameSuffix)
 	}
 	return config
 }
 
 func TestAccAWSUpstreamNetworkPeer(t *testing.T) {
 	nameSuffix := randomNameSuffix()
-	testingresource.ParallelTest(t, testingresource.TestCase{
+	resource.ParallelTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		ExternalProviders: map[string]testingresource.ExternalProvider{
+		ExternalProviders: map[string]resource.ExternalProvider{
 			"aws": {Source: "hashicorp/aws", VersionConstraint: "~> 6.0"},
 		},
-		Steps: []testingresource.TestStep{
+		Steps: []resource.TestStep{
 			{
-				Config: awsUpstreamNetworkPeerConfig(nameSuffix, "first"),
-				Check: testingresource.ComposeAggregateTestCheckFunc(
-					testingresource.TestCheckResourceAttr("aws_vpc.test", "tags.Name", fmt.Sprintf("nginxacc-vpc-%d", nameSuffix)),
-					testingresource.TestCheckResourceAttr("aws_vpc.second", "tags.Name", fmt.Sprintf("nginxacc-vpc-second-%d", nameSuffix)),
-					testingresource.TestCheckResourceAttr("aws_vpc_peering_connection.first", "tags.Name", fmt.Sprintf("nginxacc-peer-first-%d", nameSuffix)),
-					testingresource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.test", "deployment_id", "f5ads_deployment.test", "id"),
-					testingresource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.test", "peering_connection_id", "aws_vpc_peering_connection.first", "id"),
-					testingresource.TestCheckResourceAttrSet("f5ads_aws_upstream_network_peer.test", "id"),
-					testingresource.TestCheckResourceAttrSet("f5ads_aws_upstream_network_peer.test", "status"),
+				Config: awsUpstreamNetworkPeerConfig(nameSuffix, true),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.first", "deployment_id", "f5ads_deployment.test", "id"),
+					resource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.first", "peering_connection_id", "aws_vpc_peering_connection.first", "id"),
+					resource.TestCheckResourceAttrSet("f5ads_aws_upstream_network_peer.first", "id"),
+					resource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.second", "deployment_id", "f5ads_deployment.test", "id"),
+					resource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.second", "peering_connection_id", "aws_vpc_peering_connection.second", "id"),
+					resource.TestCheckResourceAttrSet("f5ads_aws_upstream_network_peer.second", "id"),
 				),
 			},
 			{
-				ResourceName:      "f5ads_aws_upstream_network_peer.test",
+				ResourceName:      "f5ads_aws_upstream_network_peer.first",
 				ImportState:       true,
 				ImportStateVerify: true,
-				// Connection status can change between refresh and import.
-				ImportStateVerifyIgnore: []string{"status"},
 			},
 			{
-				Config: awsUpstreamNetworkPeerConfig(nameSuffix, "second"),
-				Check: testingresource.ComposeAggregateTestCheckFunc(
-					testingresource.TestCheckResourceAttr("aws_vpc_peering_connection.second", "tags.Name", fmt.Sprintf("nginxacc-peer-second-%d", nameSuffix)),
-					testingresource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.test", "deployment_id", "f5ads_deployment.test", "id"),
-					testingresource.TestCheckResourceAttrPair("f5ads_aws_upstream_network_peer.test", "peering_connection_id", "aws_vpc_peering_connection.second", "id"),
-					testingresource.TestCheckResourceAttrSet("f5ads_aws_upstream_network_peer.test", "status"),
-				),
+				ResourceName:      "f5ads_aws_upstream_network_peer.second",
+				ImportState:       true,
+				ImportStateVerify: true,
 			},
 			{
-				Config: awsUpstreamNetworkPeerConfig(nameSuffix, ""),
-				Check: testingresource.TestCheckResourceAttrSet(
-					"f5ads_deployment.test", "aws_cloud_properties.vpc_id",
-				),
+				Config: awsUpstreamNetworkPeerConfig(nameSuffix, false),
 			},
 		},
 	})

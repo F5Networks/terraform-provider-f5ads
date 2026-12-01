@@ -65,7 +65,6 @@ resource "f5ads_aws_upstream_network_peer" "upstream_b" {
 ### Read-Only
 
 - `id` (String) Unique identifier for the Upstream Network Peer, assigned by F5 ADS.
-- `status` (String) Current upstream connection status reported by the deployment.
 
 ## Import
 

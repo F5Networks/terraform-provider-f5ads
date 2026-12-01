@@ -37,7 +37,6 @@ type awsUpstreamNetworkPeerResource struct {
 }
 
 type awsUpstreamNetworkPeerModel struct {
-	Status              types.String `tfsdk:"status"`
 	ID                  types.String `tfsdk:"id"`
 	DeploymentID        types.String `tfsdk:"deployment_id"`
 	PeeringConnectionID types.String `tfsdk:"peering_connection_id"`
@@ -51,10 +50,6 @@ func (r *awsUpstreamNetworkPeerResource) Schema(_ context.Context, _ resource.Sc
 	resp.Schema = schema.Schema{
 		Description: "Manages an AWS upstream network peer for an F5 ADS deployment.",
 		Attributes: map[string]schema.Attribute{
-			"status": schema.StringAttribute{
-				Computed:    true,
-				Description: "Current upstream connection status reported by the deployment.",
-			},
 			"id": schema.StringAttribute{
 				Computed:    true,
 				Description: "Unique identifier for the Upstream Network Peer, assigned by F5 ADS.",
@@ -116,22 +111,27 @@ func (r *awsUpstreamNetworkPeerResource) Create(ctx context.Context, req resourc
 		resp.Diagnostics.AddError("Error allowing AWS upstream network peer", err.Error())
 		return
 	}
-	plan.ID = types.StringValue(plan.DeploymentID.ValueString() + "/" + plan.PeeringConnectionID.ValueString())
-	plan.Status = types.StringNull()
+	dep, err := getConnectionDeployment(ctx, r.client, *id)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading AWS upstream network peer", err.Error())
+		return
+	}
+	if !plan.setFromDeployment(dep.JSON200) {
+		resp.Diagnostics.AddError("Error creating AWS upstream network peer",
+			fmt.Sprintf("Peering connection %s is missing from the deployment allowlist.", plan.PeeringConnectionID.ValueString()))
+		return
+	}
+	// Saved before waiting so a timed-out wait still leaves the allowlist entry tracked.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	status, err := waitForDeploymentConnectionStatus(ctx, r.client, *id, plan.PeeringConnectionID.ValueString(),
+	if err := waitForDeploymentConnectionStatus(ctx, r.client, *id, plan.PeeringConnectionID.ValueString(),
 		func(dep *deployments.Deployment) *deployments.NetworkConnectionStatusList {
 			return dep.Status.UpstreamConnections
-		})
-	if err != nil {
-		resp.Diagnostics.AddError("Error waiting for AWS upstream connection status", err.Error())
-		return
+		}); err != nil {
+		resp.Diagnostics.AddError("Error waiting for AWS upstream network peer status", err.Error())
 	}
-	plan.Status = status
-	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *awsUpstreamNetworkPeerResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
@@ -146,15 +146,20 @@ func (r *awsUpstreamNetworkPeerResource) Read(ctx context.Context, req resource.
 		return
 	}
 	dep, err := getConnectionDeployment(ctx, r.client, *id)
+	if errors.Is(err, errDeploymentNotFound) {
+		// The connection cannot outlive its deployment, so treat it as deleted outside Terraform.
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading AWS upstream network peer", err.Error())
 		return
 	}
-	if dep == nil || !slices.Contains(awsUpstreamPeeringAllowlist(dep.JSON200), state.PeeringConnectionID.ValueString()) {
+	// The allowlist entry may have been removed outside Terraform; dropping it from state plans a re-create.
+	if !state.setFromDeployment(dep.JSON200) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
-	state.Status = deploymentConnectionStatus(dep.JSON200.Status.UpstreamConnections, state.PeeringConnectionID.ValueString())
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
@@ -207,6 +212,19 @@ func (r *awsUpstreamNetworkPeerResource) ImportState(ctx context.Context, req re
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("peering_connection_id"), connectionID)...)
 }
 
+// setFromDeployment maps the live deployment onto the model and reports whether the peer is still allowed.
+func (m *awsUpstreamNetworkPeerModel) setFromDeployment(dep *deployments.Deployment) bool {
+	allowlist := awsUpstreamPeeringAllowlist(dep)
+	idx := slices.Index(allowlist, m.PeeringConnectionID.ValueString())
+	if idx < 0 {
+		return false
+	}
+	m.DeploymentID = types.StringValue(dep.Id.String())
+	m.PeeringConnectionID = types.StringValue(allowlist[idx])
+	m.ID = types.StringValue(m.DeploymentID.ValueString() + "/" + m.PeeringConnectionID.ValueString())
+	return true
+}
+
 func awsUpstreamPeeringAllowlist(dep *deployments.Deployment) []string {
 	if dep.CloudProperties.Aws == nil {
 		return nil
@@ -244,6 +262,8 @@ func (r *awsUpstreamNetworkPeerResource) waitForConnection(ctx context.Context, 
 		}, "upstream")
 }
 
+var errDeploymentNotFound = errors.New("deployment not found")
+
 func getConnectionDeployment(ctx context.Context, client *deployments.ClientWithResponses, id objects.ID) (*deployments.GetDeploymentResponse, error) {
 	return backoff.Retry(ctx, func() (*deployments.GetDeploymentResponse, error) {
 		dep, err := client.GetDeploymentWithResponse(ctx, id)
@@ -251,7 +271,7 @@ func getConnectionDeployment(ctx context.Context, client *deployments.ClientWith
 			return nil, backoff.Permanent(fmt.Errorf("unable to get deployment: %w", err))
 		}
 		if dep.StatusCode() == http.StatusNotFound {
-			return nil, nil
+			return nil, backoff.Permanent(fmt.Errorf("%w: %s", errDeploymentNotFound, formatAPIError(dep.StatusCode(), dep.Body)))
 		}
 		if dep.StatusCode() != http.StatusOK {
 			err := errors.New(formatAPIError(dep.StatusCode(), dep.Body))
@@ -301,38 +321,29 @@ func mergeConnectionAllowlist(current []string, connectionID string, add bool) [
 	return updated
 }
 
-func deploymentConnectionStatus(connections *deployments.NetworkConnectionStatusList, id string) types.String {
-	if connections != nil {
-		for _, connection := range *connections {
-			if connection.Id == id && connection.State != "" {
-				return types.StringValue(string(connection.State))
-			}
-		}
-	}
-	return types.StringNull()
-}
-
+// waitForDeploymentConnectionStatus succeeds once the connection reports any state, including rejected or removed.
 func waitForDeploymentConnectionStatus(
 	ctx context.Context,
 	client *deployments.ClientWithResponses,
 	id objects.ID,
 	connectionID string,
 	connections func(*deployments.Deployment) *deployments.NetworkConnectionStatusList,
-) (types.String, error) {
-	return backoff.Retry(ctx, func() (types.String, error) {
+) error {
+	_, err := backoff.Retry(ctx, func() (bool, error) {
 		dep, err := getConnectionDeployment(ctx, client, id)
 		if err != nil {
-			return types.StringNull(), backoff.Permanent(err)
+			return false, backoff.Permanent(err)
 		}
-		if dep == nil {
-			return types.StringNull(), backoff.Permanent(errors.New("deployment not found"))
+		if status := connections(dep.JSON200); status != nil {
+			for _, connection := range *status {
+				if connection.Id == connectionID && connection.State != "" {
+					return true, nil
+				}
+			}
 		}
-		status := deploymentConnectionStatus(connections(dep.JSON200), connectionID)
-		if status.IsNull() {
-			return status, fmt.Errorf("waiting for connection %s to have a status", connectionID)
-		}
-		return status, nil
+		return false, fmt.Errorf("waiting for connection %s to have a status", connectionID)
 	}, backoff.WithMaxElapsedTime(15*time.Minute))
+	return err
 }
 
 func waitForDeploymentConnection(
@@ -347,14 +358,11 @@ func waitForDeploymentConnection(
 ) error {
 	_, err := backoff.Retry(ctx, func() (bool, error) {
 		dep, err := getConnectionDeployment(ctx, client, id)
+		if errors.Is(err, errDeploymentNotFound) && !updated {
+			return true, nil
+		}
 		if err != nil {
 			return false, backoff.Permanent(err)
-		}
-		if dep == nil {
-			if !updated {
-				return true, nil
-			}
-			return false, backoff.Permanent(errors.New("deployment not found"))
 		}
 		if slices.Contains(allowlist(dep.JSON200), connectionID) != updated {
 			return false, errors.New("waiting for deployment allowlist to reflect the connection change")

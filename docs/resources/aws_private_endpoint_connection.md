@@ -63,7 +63,7 @@ resource "f5ads_aws_private_endpoint_connection" "endpoint_b" {
 
 ### Required
 
-- `deployment_id` (String) AWS deployment with a private endpoint frontend. Changing this value replaces the resource.
+- `deployment_id` (String) ID of the F5 ADS AWS deployment with a private endpoint frontend. Changing this value replaces the resource.
 - `endpoint_id` (String) AWS VPC endpoint ID or 12-digit AWS account ID to allow. Changing this value replaces the resource.
 
 ### Read-Only

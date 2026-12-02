@@ -59,7 +59,7 @@ func (r *awsUpstreamNetworkPeerResource) Schema(_ context.Context, _ resource.Sc
 			},
 			"deployment_id": schema.StringAttribute{
 				Required:    true,
-				Description: "AWS deployment whose VPC is the peer VPC. Changing this value replaces the resource.",
+				Description: "ID of the F5 ADS AWS deployment whose VPC is the peer VPC. Changing this value replaces the resource.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},

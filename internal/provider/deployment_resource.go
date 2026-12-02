@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	deployments "github.com/F5Networks/terraform-provider-f5ads/internal/provider/clients/deployments/2026-07-31"
@@ -942,7 +943,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 
 		var depFrontendPrivateEndpoint *deployments.AWSPrivateEndpoint
 		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
-			// Connection resources own the allowlist; omit it to preserve their entries on deployment updates.
+			// The allowlist is owned by f5ads_aws_private_endpoint_connection; it is filled from the live deployment at request time.
 			depFrontendPrivateEndpoint = &deployments.AWSPrivateEndpoint{}
 		}
 
@@ -959,8 +960,8 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 		}
 	}
 
-	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(*deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
-		return &depUpdateReq, nil
+	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(current *deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
+		return preserveAWSPrivateEndpointAllowlist(depUpdateReq, current), nil
 	}, false)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -1236,6 +1237,31 @@ func (r *deploymentResource) ValidateConfig(
 			return
 		}
 	}
+}
+
+// preserveAWSPrivateEndpointAllowlist echoes the live allowlist because the API clears it when a private_endpoint
+// update omits it, which would drop entries managed by f5ads_aws_private_endpoint_connection.
+// Paired with the ETag it also cannot race their changes.
+func preserveAWSPrivateEndpointAllowlist(req deployments.DeploymentUpdateRequest, current *deployments.Deployment) *deployments.DeploymentUpdateRequest {
+	if req.CloudProperties == nil || req.CloudProperties.Aws == nil || req.CloudProperties.Aws.Frontend == nil ||
+		req.CloudProperties.Aws.Frontend.PrivateEndpoint == nil {
+		return &req
+	}
+	allowlist := awsPrivateEndpointAllowlist(current)
+	if allowlist == nil {
+		return &req
+	}
+	preserved := slices.Clone(allowlist)
+	aws := *req.CloudProperties.Aws
+	frontend := *aws.Frontend
+	privateEndpoint := *frontend.PrivateEndpoint
+	privateEndpoint.PrivateLinkConnectionAllowList = &preserved
+	frontend.PrivateEndpoint = &privateEndpoint
+	aws.Frontend = &frontend
+	cloudProperties := *req.CloudProperties
+	cloudProperties.Aws = &aws
+	req.CloudProperties = &cloudProperties
+	return &req
 }
 
 func updateDeploymentWithETag(

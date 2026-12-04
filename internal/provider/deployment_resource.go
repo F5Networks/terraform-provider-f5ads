@@ -108,12 +108,24 @@ type PrivateEndpointModel struct {
 }
 
 type AwsCloudPropertiesModel struct {
-	VpcID         types.String      `tfsdk:"vpc_id"`
-	AccountID     types.String      `tfsdk:"account_id"`
-	Region        types.String      `tfsdk:"region"`
-	Ipv4CidrBlock types.String      `tfsdk:"ipv4_cidr_block"`
-	Identity      *AwsIdentityModel `tfsdk:"identity"`
-	Frontend      AwsFrontendModel  `tfsdk:"frontend"`
+	VpcID         types.String        `tfsdk:"vpc_id"`
+	AccountID     types.String        `tfsdk:"account_id"`
+	Region        types.String        `tfsdk:"region"`
+	Ipv4CidrBlock types.String        `tfsdk:"ipv4_cidr_block"`
+	Identity      *AwsIdentityModel   `tfsdk:"identity"`
+	Frontend      AwsFrontendModel    `tfsdk:"frontend"`
+	Monitoring    *AwsMonitoringModel `tfsdk:"monitoring"`
+}
+
+// AwsMonitoringModel configures exporting deployment telemetry to AWS CloudWatch.
+type AwsMonitoringModel struct {
+	Logs    *AwsMonitoringExportModel `tfsdk:"logs"`
+	Metrics *AwsMonitoringExportModel `tfsdk:"metrics"`
+}
+
+// AwsMonitoringExportModel configures a single telemetry export (logs or metrics).
+type AwsMonitoringExportModel struct {
+	CloudwatchGroup types.String `tfsdk:"cloudwatch_group"`
 }
 
 type AwsIdentityModel struct {
@@ -430,6 +442,40 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							},
 						},
 					},
+					"monitoring": schema.SingleNestedAttribute{
+						Optional: true,
+						Description: "Configuration for exporting deployment telemetry into AWS CloudWatch. " +
+							"Requires an identity customer_role_arn with permission to write to the CloudWatch groups. " +
+							"Remove this block to disable telemetry export.",
+						Attributes: map[string]schema.Attribute{
+							"logs": schema.SingleNestedAttribute{
+								Optional:    true,
+								Description: "Exports deployment logs to AWS CloudWatch. Remove this block to disable logs export.",
+								Attributes: map[string]schema.Attribute{
+									"cloudwatch_group": schema.StringAttribute{
+										Required:    true,
+										Description: "Name of the AWS CloudWatch group to export deployment logs into.",
+										Validators: []validator.String{
+											stringvalidator.LengthAtLeast(1),
+										},
+									},
+								},
+							},
+							"metrics": schema.SingleNestedAttribute{
+								Optional:    true,
+								Description: "Exports deployment metrics to AWS CloudWatch. Remove this block to disable metrics export.",
+								Attributes: map[string]schema.Attribute{
+									"cloudwatch_group": schema.StringAttribute{
+										Required:    true,
+										Description: "Name of the AWS CloudWatch group to export deployment metrics into.",
+										Validators: []validator.String{
+											stringvalidator.LengthAtLeast(1),
+										},
+									},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
@@ -522,6 +568,22 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 			Region:        plan.AwsCloudProperties.Region.ValueString(),
 			Ipv4CidrBlock: plan.AwsCloudProperties.Ipv4CidrBlock.ValueString(),
 		}
+
+		monitoring := &deployments.AWSMonitoring{
+			Logs:    &deployments.AWSMonitoringLogs{Enabled: new(bool)},
+			Metrics: &deployments.AWSMonitoringMetrics{Enabled: new(bool)},
+		}
+		if mon := plan.AwsCloudProperties.Monitoring; mon != nil {
+			if mon.Logs != nil {
+				*monitoring.Logs.Enabled = true
+				monitoring.Logs.CloudwatchGroup = mon.Logs.CloudwatchGroup.ValueStringPointer()
+			}
+			if mon.Metrics != nil {
+				*monitoring.Metrics.Enabled = true
+				monitoring.Metrics.CloudwatchGroup = mon.Metrics.CloudwatchGroup.ValueStringPointer()
+			}
+		}
+		depAwsCloudProperties.Monitoring = monitoring
 
 		if plan.AwsCloudProperties.Identity != nil {
 			depAwsCloudProperties.Identity = &deployments.CreateAWSIdentity{
@@ -763,6 +825,10 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 	}
 
 	if deploymentResponse.CloudProperties.Aws != nil {
+		var priorMonitoring *AwsMonitoringModel
+		if state.AwsCloudProperties != nil {
+			priorMonitoring = state.AwsCloudProperties.Monitoring
+		}
 		var awsCloudProperties AwsCloudPropertiesModel
 		awsCloudProperties.VpcID = types.StringValue(deploymentResponse.CloudProperties.Aws.VpcId)
 		awsCloudProperties.AccountID = types.StringValue(deploymentResponse.CloudProperties.Aws.AccountId)
@@ -797,6 +863,19 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 			awsCloudProperties.Frontend.PrivateEndpoint = &AwsPrivateEndpointModel{
 				PrivateLinkServiceEndpointName: awsPrivateLinkServiceEndpointName(deploymentResponse),
 			}
+		}
+
+		var monitoring AwsMonitoringModel
+		if apiMon := deploymentResponse.CloudProperties.Aws.Monitoring; apiMon != nil {
+			if apiMon.Logs != nil && apiMon.Logs.Enabled != nil && *apiMon.Logs.Enabled {
+				monitoring.Logs = &AwsMonitoringExportModel{CloudwatchGroup: types.StringPointerValue(apiMon.Logs.CloudwatchGroup)}
+			}
+			if apiMon.Metrics != nil && apiMon.Metrics.Enabled != nil && *apiMon.Metrics.Enabled {
+				monitoring.Metrics = &AwsMonitoringExportModel{CloudwatchGroup: types.StringPointerValue(apiMon.Metrics.CloudwatchGroup)}
+			}
+		}
+		if priorMonitoring != nil || monitoring.Logs != nil || monitoring.Metrics != nil {
+			awsCloudProperties.Monitoring = &monitoring
 		}
 		state.AwsCloudProperties = &awsCloudProperties
 	}
@@ -935,6 +1014,22 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 			depFrontendManagedPublicEndpoint.Acl = &acl
 		}
 
+		// Always send monitoring so that removing the block disables export.
+		monitoring := &deployments.AWSMonitoring{
+			Logs:    &deployments.AWSMonitoringLogs{Enabled: new(bool)},
+			Metrics: &deployments.AWSMonitoringMetrics{Enabled: new(bool)},
+		}
+		if mon := plan.AwsCloudProperties.Monitoring; mon != nil {
+			if mon.Logs != nil {
+				*monitoring.Logs.Enabled = true
+				monitoring.Logs.CloudwatchGroup = mon.Logs.CloudwatchGroup.ValueStringPointer()
+			}
+			if mon.Metrics != nil {
+				*monitoring.Metrics.Enabled = true
+				monitoring.Metrics.CloudwatchGroup = mon.Metrics.CloudwatchGroup.ValueStringPointer()
+			}
+		}
+
 		emptyStr := ""
 		customerRoleArn := &emptyStr
 		if plan.AwsCloudProperties.Identity != nil {
@@ -956,6 +1051,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 				Identity: &deployments.UpdateAWSIdentity{
 					CustomerRoleArn: customerRoleArn,
 				},
+				Monitoring: monitoring,
 			},
 		}
 	}
@@ -1235,6 +1331,32 @@ func (r *deploymentResource) ValidateConfig(
 				"Exactly one of managed_public_endpoint or private_endpoint must be specified within the frontend block of aws_cloud_properties.",
 			)
 			return
+		}
+
+		// Telemetry export uses the customer IAM role, so it fails without identity.
+		var identity, logs, metrics types.Object
+		monitoring := path.Root("aws_cloud_properties").AtName("monitoring")
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("aws_cloud_properties").AtName("identity"), &identity)...)
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, monitoring.AtName("logs"), &logs)...)
+		resp.Diagnostics.Append(req.Config.GetAttribute(ctx, monitoring.AtName("metrics"), &metrics)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if identity.IsNull() {
+			if !logs.IsNull() && !logs.IsUnknown() {
+				resp.Diagnostics.AddAttributeError(
+					monitoring.AtName("logs"),
+					"Invalid Configuration",
+					"monitoring.logs requires identity.customer_role_arn to be set within aws_cloud_properties.",
+				)
+			}
+			if !metrics.IsNull() && !metrics.IsUnknown() {
+				resp.Diagnostics.AddAttributeError(
+					monitoring.AtName("metrics"),
+					"Invalid Configuration",
+					"monitoring.metrics requires identity.customer_role_arn to be set within aws_cloud_properties.",
+				)
+			}
 		}
 	}
 }

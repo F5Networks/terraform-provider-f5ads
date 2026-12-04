@@ -59,13 +59,12 @@ resource "f5ads_aws_upstream_network_peer" "upstream_b" {
 
 ### Required
 
-- `deployment_id` (String) AWS deployment whose VPC is the peer VPC. Changing this value replaces the resource.
+- `deployment_id` (String) ID of the F5 ADS AWS deployment whose VPC is the peer VPC. Changing this value replaces the resource.
 - `peering_connection_id` (String) Single AWS VPC peering connection ID to allow. Changing this value replaces the resource.
 
 ### Read-Only
 
 - `id` (String) Unique identifier for the Upstream Network Peer, assigned by F5 ADS.
-- `status` (String) Current upstream connection status reported by the deployment.
 
 ## Import
 

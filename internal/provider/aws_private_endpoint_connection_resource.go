@@ -57,7 +57,7 @@ func (r *awsPrivateEndpointConnectionResource) Schema(_ context.Context, _ resou
 			},
 			"deployment_id": schema.StringAttribute{
 				Required:    true,
-				Description: "AWS deployment with a private endpoint frontend. Changing this value replaces the resource.",
+				Description: "ID of the F5 ADS AWS deployment with a private endpoint frontend. Changing this value replaces the resource.",
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
 				},
@@ -109,13 +109,27 @@ func (r *awsPrivateEndpointConnectionResource) Create(ctx context.Context, req r
 		resp.Diagnostics.AddError("Error allowing AWS private endpoint connection", err.Error())
 		return
 	}
-	plan.ID = types.StringValue(plan.DeploymentID.ValueString() + "/" + plan.EndpointID.ValueString())
+	dep, err := getConnectionDeployment(ctx, r.client, *id)
+	if err != nil {
+		resp.Diagnostics.AddError("Error reading AWS private endpoint connection", err.Error())
+		return
+	}
+	if !plan.setFromDeployment(dep.JSON200) {
+		resp.Diagnostics.AddError("Error creating AWS private endpoint connection",
+			fmt.Sprintf("Endpoint %s is missing from the deployment allowlist.", plan.EndpointID.ValueString()))
+		return
+	}
+	// Saved before waiting so a timed-out wait still leaves the allowlist entry tracked.
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	// Account ID entries never report a connection status.
 	if resp.Diagnostics.HasError() || !strings.HasPrefix(plan.EndpointID.ValueString(), "vpce-") {
 		return
 	}
-	if err := r.waitForConnection(ctx, *id, plan.EndpointID.ValueString(), true); err != nil {
-		resp.Diagnostics.AddError("Error waiting for AWS private endpoint connection acceptance", err.Error())
+	if err := waitForDeploymentConnectionStatus(ctx, r.client, *id, plan.EndpointID.ValueString(),
+		func(dep *deployments.Deployment) *deployments.NetworkConnectionStatusList {
+			return dep.Status.FrontendConnections
+		}); err != nil {
+		resp.Diagnostics.AddError("Error waiting for AWS private endpoint connection status", err.Error())
 	}
 }
 
@@ -131,11 +145,17 @@ func (r *awsPrivateEndpointConnectionResource) Read(ctx context.Context, req res
 		return
 	}
 	dep, err := getConnectionDeployment(ctx, r.client, *id)
+	if errors.Is(err, errDeploymentNotFound) {
+		// The connection cannot outlive its deployment, so treat it as deleted outside Terraform.
+		resp.State.RemoveResource(ctx)
+		return
+	}
 	if err != nil {
 		resp.Diagnostics.AddError("Error reading AWS private endpoint connection", err.Error())
 		return
 	}
-	if dep == nil || !slices.Contains(awsPrivateEndpointAllowlist(dep.JSON200), state.EndpointID.ValueString()) {
+	// The allowlist entry may have been removed outside Terraform; dropping it from state plans a re-create.
+	if !state.setFromDeployment(dep.JSON200) {
 		resp.State.RemoveResource(ctx)
 		return
 	}
@@ -189,6 +209,19 @@ func (r *awsPrivateEndpointConnectionResource) ImportState(ctx context.Context, 
 	}
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("deployment_id"), deploymentID)...)
 	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("endpoint_id"), endpointID)...)
+}
+
+// setFromDeployment maps the live deployment onto the model and reports whether the endpoint is still allowed.
+func (m *awsPrivateEndpointConnectionModel) setFromDeployment(dep *deployments.Deployment) bool {
+	allowlist := awsPrivateEndpointAllowlist(dep)
+	idx := slices.Index(allowlist, m.EndpointID.ValueString())
+	if idx < 0 {
+		return false
+	}
+	m.DeploymentID = types.StringValue(dep.Id.String())
+	m.EndpointID = types.StringValue(allowlist[idx])
+	m.ID = types.StringValue(m.DeploymentID.ValueString() + "/" + m.EndpointID.ValueString())
+	return true
 }
 
 func awsPrivateEndpointAllowlist(dep *deployments.Deployment) []string {

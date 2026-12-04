@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	deployments "github.com/F5Networks/terraform-provider-f5ads/internal/provider/clients/deployments/2026-07-31"
@@ -149,6 +150,9 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 			"private_link_service_endpoint_name": schema.StringAttribute{
 				Computed:    true,
 				Description: "AWS PrivateLink service endpoint name for a private frontend. Use as the service_name of an AWS VPC endpoint.",
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.UseNonNullStateForUnknown(),
+				},
 			},
 			"name": schema.StringAttribute{
 				Required:    true,
@@ -336,14 +340,14 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 						Computed:    true,
 						Description: "AWS VPC ID of the deployment.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.UseStateForUnknown(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
 						},
 					},
 					"account_id": schema.StringAttribute{
 						Computed:    true,
 						Description: "AWS account ID hosting the deployment.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.UseStateForUnknown(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
 						},
 					},
 					"region": schema.StringAttribute{
@@ -536,13 +540,13 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 			depFrontendManagedPublicEndpoint.Acl = acl
 			depAwsCloudProperties.Frontend.ManagedPublicEndpoint = depFrontendManagedPublicEndpoint
 		}
-
-		depReq.CloudProperties = deployments.CreateDeploymentCloudProperties{
-			Aws: depAwsCloudProperties,
-		}
 		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
 			// Connection resources own the allowlist; keep the frontend enabled without managing it here.
 			depAwsCloudProperties.Frontend.PrivateEndpoint = &deployments.AWSPrivateEndpoint{}
+		}
+
+		depReq.CloudProperties = deployments.CreateDeploymentCloudProperties{
+			Aws: depAwsCloudProperties,
 		}
 	}
 
@@ -937,24 +941,27 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 			customerRoleArn = plan.AwsCloudProperties.Identity.CustomerRoleArn.ValueStringPointer()
 		}
 
+		var depFrontendPrivateEndpoint *deployments.AWSPrivateEndpoint
+		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
+			// The allowlist is owned by f5ads_aws_private_endpoint_connection; it is filled from the live deployment at request time.
+			depFrontendPrivateEndpoint = &deployments.AWSPrivateEndpoint{}
+		}
+
 		depUpdateReq.CloudProperties = &deployments.UpdateDeploymentCloudProperties{
 			Aws: &deployments.UpdateAWSDeploymentProperties{
 				Frontend: &deployments.UpdateAWSFrontendInfo{
 					ManagedPublicEndpoint: depFrontendManagedPublicEndpoint,
+					PrivateEndpoint:       depFrontendPrivateEndpoint,
 				},
 				Identity: &deployments.UpdateAWSIdentity{
 					CustomerRoleArn: customerRoleArn,
 				},
 			},
 		}
-		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
-			// Connection resources own the allowlist; omit it to preserve their entries on deployment updates.
-			depUpdateReq.CloudProperties.Aws.Frontend.PrivateEndpoint = &deployments.AWSPrivateEndpoint{}
-		}
 	}
 
-	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(*deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
-		return &depUpdateReq, nil
+	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(current *deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
+		return preserveAWSPrivateEndpointAllowlist(depUpdateReq, current), nil
 	}, false)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -1230,6 +1237,31 @@ func (r *deploymentResource) ValidateConfig(
 			return
 		}
 	}
+}
+
+// preserveAWSPrivateEndpointAllowlist echoes the live allowlist because the API clears it when a private_endpoint
+// update omits it, which would drop entries managed by f5ads_aws_private_endpoint_connection.
+// Paired with the ETag it also cannot race their changes.
+func preserveAWSPrivateEndpointAllowlist(req deployments.DeploymentUpdateRequest, current *deployments.Deployment) *deployments.DeploymentUpdateRequest {
+	if req.CloudProperties == nil || req.CloudProperties.Aws == nil || req.CloudProperties.Aws.Frontend == nil ||
+		req.CloudProperties.Aws.Frontend.PrivateEndpoint == nil {
+		return &req
+	}
+	allowlist := awsPrivateEndpointAllowlist(current)
+	if allowlist == nil {
+		return &req
+	}
+	preserved := slices.Clone(allowlist)
+	aws := *req.CloudProperties.Aws
+	frontend := *aws.Frontend
+	privateEndpoint := *frontend.PrivateEndpoint
+	privateEndpoint.PrivateLinkConnectionAllowList = &preserved
+	frontend.PrivateEndpoint = &privateEndpoint
+	aws.Frontend = &frontend
+	cloudProperties := *req.CloudProperties
+	cloudProperties.Aws = &aws
+	req.CloudProperties = &cloudProperties
+	return &req
 }
 
 func updateDeploymentWithETag(

@@ -73,10 +73,17 @@ resource "f5ads_deployment" "test" {
 
 func baseAWSCustomerVPCConfig(nameSuffix int) string {
 	return fmt.Sprintf(`
-resource "aws_vpc" "test" {
+resource "aws_vpc" "first" {
   cidr_block = "10.1.0.0/16"
   tags = {
-    Name = "nginxacc-vpc-%d"
+    Name = "nginxacc-vpc-first-%[1]d"
+  }
+}
+
+resource "aws_vpc" "second" {
+  cidr_block = "10.2.0.0/16"
+  tags = {
+    Name = "nginxacc-vpc-second-%[1]d"
   }
 }
 `, nameSuffix)

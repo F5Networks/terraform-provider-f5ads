@@ -579,7 +579,7 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error polling deployment creation",
-			"could not poll deployment creation, unexpected err"+err.Error(),
+			"could not poll deployment creation, unexpected error: "+err.Error(),
 		)
 		return
 	}
@@ -991,7 +991,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	if err != nil {
 		resp.Diagnostics.AddError(
 			"Error polling deployment update",
-			"could not poll deployment update, unexpected err"+err.Error(),
+			"could not poll deployment update, unexpected error: "+err.Error(),
 		)
 		return
 	}

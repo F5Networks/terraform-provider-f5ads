@@ -5,6 +5,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"os"
 	"regexp"
 	"testing"
 
@@ -584,6 +585,127 @@ func TestAccConfigResourcePayloads(t *testing.T) {
 	})
 }
 
+func awsSecretsManagerPayloadConfig(nameSuffix int, roleARN, secretARN string, attach bool, path, versionStage string) string {
+	const region = "us-west-2"
+
+	conf := nginxConfContents
+	payloads := ""
+	identity := ""
+	if attach {
+		conf = tlsNginxConf(path, path)
+		resourceName := secretARN
+		if versionStage != "" {
+			resourceName = fmt.Sprintf("%s?version_stage=%s", secretARN, versionStage)
+		}
+		payloads = fmt.Sprintf(`
+  payloads = [
+    {
+      type          = "aws_secrets_manager"
+      resource_name = %q
+      paths         = [%q]
+    },
+  ]`, resourceName, path)
+		identity = fmt.Sprintf(`
+    identity = {
+      customer_role_arn = %q
+    }`, roleARN)
+	}
+
+	return fmt.Sprintf(`
+%[1]s
+
+resource "f5ads_configuration" "test" {
+  name = "nginxacc-%[2]d"
+  configs = [
+    {
+      name = "/etc/nginx"
+      files = [
+        {
+          name     = "nginx.conf"
+          contents = base64encode(%[3]q)
+        }
+      ]
+    }
+  ]%[4]s
+}
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-%[2]d"
+  capacity                = 10
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+  aws_cloud_properties = {
+    region          = %[5]q
+    ipv4_cidr_block = "10.0.0.0/24"%[6]s
+    frontend = {
+      managed_public_endpoint = {
+        acl = []
+      }
+    }
+  }
+}
+`, providerConfig, nameSuffix, conf, payloads, region, identity)
+}
+
+// TestAccConfigResourceAWSSecretsManagerPayload exercises aws_secrets_manager
+// payloads end-to-end.
+func TestAccConfigResourceAWSSecretsManagerPayload(t *testing.T) {
+	nameSuffix := randomNameSuffix()
+	roleARN := os.Getenv("AWS_SECRETS_ROLE_ARN")
+	secretARN := os.Getenv("AWS_SECRET_ARN")
+	const (
+		configName     = "f5ads_configuration.test"
+		deploymentName = "f5ads_deployment.test"
+	)
+
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config: awsSecretsManagerPayloadConfig(nameSuffix, roleARN, secretARN, false, "", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrSet(deploymentName, "aws_cloud_properties.account_id"),
+					resource.TestCheckNoResourceAttr(configName, "payloads.#"),
+				),
+			},
+			// Attach the role to the deployment and mount the secret.
+			{
+				Config: awsSecretsManagerPayloadConfig(nameSuffix, roleARN, secretARN, true, "/etc/nginx/tls/server.pem", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(configName, "payloads.#", "1"),
+					resource.TestCheckResourceAttr(configName, "payloads.0.type", "aws_secrets_manager"),
+					resource.TestCheckResourceAttr(configName, "payloads.0.resource_name", secretARN),
+					resource.TestCheckNoResourceAttr(configName, "payloads.0.object_id"),
+					resource.TestCheckResourceAttr(configName, "payloads.0.paths.#", "1"),
+					resource.TestCheckResourceAttr(configName, "payloads.0.paths.0", "/etc/nginx/tls/server.pem"),
+					resource.TestCheckResourceAttr(deploymentName, "aws_cloud_properties.identity.customer_role_arn", roleARN),
+					resource.TestCheckResourceAttrPair(deploymentName, "nginx_config_version_id", configName, "latest_version_id"),
+				),
+			},
+			{
+				ResourceName:      configName,
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				Config: awsSecretsManagerPayloadConfig(nameSuffix, roleARN, secretARN, true, "/etc/nginx/certs/site.pem", "AWSCURRENT"),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr(configName, "payloads.0.resource_name", secretARN+"?version_stage=AWSCURRENT"),
+					resource.TestCheckResourceAttr(configName, "payloads.0.paths.0", "/etc/nginx/certs/site.pem"),
+					resource.TestCheckResourceAttrPair(deploymentName, "nginx_config_version_id", configName, "latest_version_id"),
+				),
+			},
+			{
+				Config: awsSecretsManagerPayloadConfig(nameSuffix, roleARN, secretARN, false, "", ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr(configName, "payloads.#"),
+					resource.TestCheckNoResourceAttr(deploymentName, "aws_cloud_properties.identity"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccConfigResourcePayloadsValidation(t *testing.T) {
 	resource.ParallelTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
@@ -619,6 +741,25 @@ func TestAccConfigResourcePayloadsValidation(t *testing.T) {
       type      = "managed_certificate"
       object_id = "cert_123"
       paths     = [""]
+    }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`string length must be at\s+least 1`),
+			},
+			{
+				Config: configResourceInvalidPayload("nginxacc-bothrefs", `{
+      type          = "aws_secrets_manager"
+      object_id     = "cert_123"
+      resource_name = "arn:aws:secretsmanager:us-east-1:123456789012:secret:my-cert-AbCdEf"
+      paths         = ["/etc/nginx/tls/server.pem"]
+    }`),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`Invalid Attribute Combination`),
+			},
+			{
+				Config: configResourceInvalidPayload("nginxacc-emptyresname", `{
+      type          = "aws_secrets_manager"
+      resource_name = ""
+      paths         = ["/etc/nginx/tls/server.pem"]
     }`),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`string length must be at\s+least 1`),

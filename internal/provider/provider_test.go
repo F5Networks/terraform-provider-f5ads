@@ -29,6 +29,12 @@ var (
 	}
 )
 
+// awsProviderVersion pins the hashicorp/aws provider used by acceptance tests.
+const awsProviderVersion = "6.74.0"
+
+// googleProviderVersion pins the hashicorp/google provider used by acceptance tests.
+const googleProviderVersion = "8.12.0"
+
 // randomNameSuffix returns a random suffix used to uniquely name test resources.
 // The F5 ADS API constrains a deployment name to at most 30 characters
 // Bounding the suffix to at most 8 digits keeps every test name within the limit.

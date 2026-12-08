@@ -232,7 +232,7 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 		ExternalProviders: map[string]resource.ExternalProvider{
 			"google": {
 				Source:            "hashicorp/google",
-				VersionConstraint: "~> 7.40",
+				VersionConstraint: googleProviderVersion,
 			},
 		},
 		Steps: []resource.TestStep{
@@ -627,7 +627,7 @@ func TestAccDeploymentResourceGooglePrivateEndpoint(t *testing.T) {
 		ExternalProviders: map[string]resource.ExternalProvider{
 			"google": {
 				Source:            "hashicorp/google",
-				VersionConstraint: "~> 7.40",
+				VersionConstraint: googleProviderVersion,
 			},
 		},
 		Steps: []resource.TestStep{
@@ -821,7 +821,7 @@ func TestAccDeploymentResourceGoogleFrontendValidation(t *testing.T) {
 		ExternalProviders: map[string]resource.ExternalProvider{
 			"google": {
 				Source:            "hashicorp/google",
-				VersionConstraint: "~> 7.40",
+				VersionConstraint: googleProviderVersion,
 			},
 		},
 		Steps: []resource.TestStep{

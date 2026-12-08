@@ -37,7 +37,7 @@ func TestAccAWSUpstreamNetworkPeer(t *testing.T) {
 	resource.ParallelTest(t, resource.TestCase{
 		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
 		ExternalProviders: map[string]resource.ExternalProvider{
-			"aws": {Source: "hashicorp/aws", VersionConstraint: "~> 6.0"},
+			"aws": {Source: "hashicorp/aws", VersionConstraint: awsProviderVersion},
 		},
 		Steps: []resource.TestStep{
 			{

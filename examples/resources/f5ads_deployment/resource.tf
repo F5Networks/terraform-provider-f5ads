@@ -129,5 +129,13 @@ resource "f5ads_deployment" "aws_managed_public_endpoint" {
         ]
       }
     }
+    monitoring = {
+      logs = {
+        cloudwatch_group = "/f5ads/deployment/logs"
+      }
+      metrics = {
+        cloudwatch_group = "/f5ads/deployment/metrics"
+      }
+    }
   }
 }

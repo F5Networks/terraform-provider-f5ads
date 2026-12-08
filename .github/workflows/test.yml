@@ -79,4 +79,5 @@ jobs:
           GOOGLE_PROJECT: ${{ secrets.GOOGLE_PROJECT }}
           AWS_SECRETS_ROLE_ARN: ${{ secrets.AWS_SECRETS_ROLE_ARN }}
           AWS_SECRET_ARN: ${{ secrets.AWS_SECRET_ARN }}
+          AWS_LOGGING_ROLE_ARN: ${{ secrets.AWS_LOGGING_ROLE_ARN }}
         run: make testacc

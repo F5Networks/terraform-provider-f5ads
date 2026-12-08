@@ -144,6 +144,14 @@ resource "f5ads_deployment" "aws_managed_public_endpoint" {
         ]
       }
     }
+    monitoring = {
+      logs = {
+        cloudwatch_group = "/f5ads/deployment/logs"
+      }
+      metrics = {
+        cloudwatch_group = "/f5ads/deployment/metrics"
+      }
+    }
   }
 }
 ```
@@ -186,6 +194,7 @@ Required:
 Optional:
 
 - `identity` (Attributes) Identity configuration for the deployment. Remove this block to disable IAM role association. (see [below for nested schema](#nestedatt--aws_cloud_properties--identity))
+- `monitoring` (Attributes) Configuration for exporting deployment telemetry into AWS CloudWatch. Requires an identity customer_role_arn with permission to write to the CloudWatch groups. Remove this block, or leave it empty, to disable telemetry export. (see [below for nested schema](#nestedatt--aws_cloud_properties--monitoring))
 
 Read-Only:
 
@@ -237,6 +246,31 @@ Read-Only:
 Required:
 
 - `customer_role_arn` (String) ARN of the IAM role created in your AWS account for F5 ADS to assume, granting access to services such as CloudWatch and AWS Secrets Manager.
+
+
+<a id="nestedatt--aws_cloud_properties--monitoring"></a>
+### Nested Schema for `aws_cloud_properties.monitoring`
+
+Optional:
+
+- `logs` (Attributes) Exports deployment logs to AWS CloudWatch. Remove this block to disable logs export. (see [below for nested schema](#nestedatt--aws_cloud_properties--monitoring--logs))
+- `metrics` (Attributes) Exports deployment metrics to AWS CloudWatch. Remove this block to disable metrics export. (see [below for nested schema](#nestedatt--aws_cloud_properties--monitoring--metrics))
+
+<a id="nestedatt--aws_cloud_properties--monitoring--logs"></a>
+### Nested Schema for `aws_cloud_properties.monitoring.logs`
+
+Required:
+
+- `cloudwatch_group` (String) Name of the AWS CloudWatch group to export deployment logs into.
+
+
+<a id="nestedatt--aws_cloud_properties--monitoring--metrics"></a>
+### Nested Schema for `aws_cloud_properties.monitoring.metrics`
+
+Required:
+
+- `cloudwatch_group` (String) Name of the AWS CloudWatch group to export deployment metrics into.
+
 
 
 

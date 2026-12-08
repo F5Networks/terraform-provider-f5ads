@@ -619,6 +619,144 @@ func TestAccDeploymentResourceAWSManagedPublicEndpoint(t *testing.T) {
 	})
 }
 
+// awsCloudWatchMonitoringConfig creates the CloudWatch log groups that the deployment exports to,
+// plus a deployment with the given monitoring block.
+func awsCloudWatchMonitoringConfig(nameSuffix int, roleArn, monitoring string) string {
+	const region = "us-east-2"
+	return fmt.Sprintf(`
+%[1]s
+
+%[2]s
+
+%[3]s
+
+resource "aws_cloudwatch_log_group" "logs" {
+  name              = "nginxacc-logs-%[4]d"
+  retention_in_days = 1
+  tags = {
+    Name = "nginxacc-logs-%[4]d"
+  }
+}
+
+resource "aws_cloudwatch_log_group" "metrics" {
+  name              = "nginxacc-metrics-%[4]d"
+  retention_in_days = 1
+  tags = {
+    Name = "nginxacc-metrics-%[4]d"
+  }
+}
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-%[4]d"
+  capacity                = 10
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+  aws_cloud_properties = {
+    region          = %[7]q
+    ipv4_cidr_block = "10.0.0.0/24"
+    identity = {
+      customer_role_arn = %[5]q
+    }
+    frontend = {
+      managed_public_endpoint = {
+        acl = [
+          {
+            source_prefixes = ["0.0.0.0/0"]
+            port_range      = "80"
+            protocol        = "tcp"
+          }
+        ]
+      }
+    }
+    %[6]s
+  }
+}
+`, providerConfig, baseNginxConfig(), awsAcceptanceProviderConfig(region), nameSuffix, roleArn, monitoring, region)
+}
+
+const awsMonitoringLogsAndMetrics = `monitoring = {
+      logs = {
+        cloudwatch_group = aws_cloudwatch_log_group.logs.name
+      }
+      metrics = {
+        cloudwatch_group = aws_cloudwatch_log_group.metrics.name
+      }
+    }`
+
+const awsMonitoringGroupsSwapped = `monitoring = {
+      logs = {
+        cloudwatch_group = aws_cloudwatch_log_group.metrics.name
+      }
+      metrics = {
+        cloudwatch_group = aws_cloudwatch_log_group.logs.name
+      }
+    }`
+
+const awsMonitoringLogsOnly = `monitoring = {
+      logs = {
+        cloudwatch_group = aws_cloudwatch_log_group.logs.name
+      }
+    }`
+
+func TestAccDeploymentResourceAWSCloudWatchMonitoring(t *testing.T) {
+	nameSuffix := randomNameSuffix()
+	roleArn := os.Getenv("AWS_LOGGING_ROLE_ARN")
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders: map[string]resource.ExternalProvider{
+			"aws": {Source: "hashicorp/aws", VersionConstraint: "~> 6.0"},
+		},
+		Steps: []resource.TestStep{
+			// Create with logs and metrics export enabled.
+			{
+				Config: awsCloudWatchMonitoringConfig(nameSuffix, roleArn, awsMonitoringLogsAndMetrics),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("aws_cloudwatch_log_group.logs", "tags.Name", fmt.Sprintf("nginxacc-logs-%d", nameSuffix)),
+					resource.TestCheckResourceAttr("aws_cloudwatch_log_group.metrics", "tags.Name", fmt.Sprintf("nginxacc-metrics-%d", nameSuffix)),
+					resource.TestCheckResourceAttr("f5ads_deployment.test", "cloud", "aws"),
+					resource.TestCheckResourceAttr("f5ads_deployment.test", "aws_cloud_properties.region", "us-east-2"),
+					resource.TestCheckResourceAttr("f5ads_deployment.test", "aws_cloud_properties.identity.customer_role_arn", roleArn),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", "aws_cloud_properties.monitoring.logs.cloudwatch_group", "aws_cloudwatch_log_group.logs", "name"),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", "aws_cloud_properties.monitoring.metrics.cloudwatch_group", "aws_cloudwatch_log_group.metrics", "name"),
+					resource.TestCheckResourceAttrSet("f5ads_deployment.test", "id"),
+				),
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				Config: awsCloudWatchMonitoringConfig(nameSuffix, roleArn, awsMonitoringGroupsSwapped),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", "aws_cloud_properties.monitoring.logs.cloudwatch_group", "aws_cloudwatch_log_group.metrics", "name"),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", "aws_cloud_properties.monitoring.metrics.cloudwatch_group", "aws_cloudwatch_log_group.logs", "name"),
+				),
+			},
+			// Logs only, metrics export disabled by omission.
+			{
+				Config: awsCloudWatchMonitoringConfig(nameSuffix, roleArn, awsMonitoringLogsOnly),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", "aws_cloud_properties.monitoring.logs.cloudwatch_group", "aws_cloudwatch_log_group.logs", "name"),
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "aws_cloud_properties.monitoring.metrics"),
+				),
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// Removing the monitoring block disables telemetry export.
+			{
+				Config: awsCloudWatchMonitoringConfig(nameSuffix, roleArn, ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "aws_cloud_properties.monitoring"),
+				),
+			},
+		},
+	})
+}
+
 func TestAccDeploymentResourceGooglePrivateEndpoint(t *testing.T) {
 	nameSuffix := randomNameSuffix()
 	gcpProject := os.Getenv("GOOGLE_PROJECT")
@@ -779,6 +917,56 @@ func TestAccDeploymentResourceCloudExclusivityValidation(t *testing.T) {
 				Config:      deploymentWithBothCloudProperties(),
 				PlanOnly:    true,
 				ExpectError: regexp.MustCompile(`Only one of google_cloud_properties or aws_cloud_properties can be specified`),
+			},
+		},
+	})
+}
+func awsDeploymentWithMonitoringWithoutIdentity() string {
+	return fmt.Sprintf(`
+%s
+
+%s
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-monitoring-no-identity"
+  capacity                = 10
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+
+  aws_cloud_properties = {
+    region          = "us-east-1"
+    ipv4_cidr_block = "10.0.0.0/24"
+    frontend = {
+      managed_public_endpoint = {
+        acl = []
+      }
+    }
+    monitoring = {
+      logs = {
+        cloudwatch_group = "/f5ads/acc/logs"
+      }
+      metrics = {
+        cloudwatch_group = "/f5ads/acc/metrics"
+      }
+    }
+  }
+}
+`, providerConfig, baseNginxConfig())
+}
+
+func TestAccDeploymentResourceAWSMonitoringValidation(t *testing.T) {
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		Steps: []resource.TestStep{
+			{
+				Config:      awsDeploymentWithMonitoringWithoutIdentity(),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`monitoring\.logs requires\s+identity\.customer_role_arn`),
+			},
+			{
+				Config:      awsDeploymentWithMonitoringWithoutIdentity(),
+				PlanOnly:    true,
+				ExpectError: regexp.MustCompile(`monitoring\.metrics requires\s+identity\.customer_role_arn`),
 			},
 		},
 	})

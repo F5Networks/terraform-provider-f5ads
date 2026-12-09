@@ -76,6 +76,7 @@ Refer to the following examples:
 - `f5ads_configuration` - Manage F5 ADS configurations
 - `f5ads_certificate` - Manage F5 ADS certificates
 - `f5ads_aws_upstream_network_peer` - Manage AWS VPC peering connection for F5 ADS deployments
+- `f5ads_google_upstream_network_attachment` - Attach a Google Cloud network attachment to an F5 ADS deployment after allowlisting the deployment project
 - `f5ads_aws_private_endpoint_connection` - Manage AWS private endpoint connection for F5 ADS deployments
 
 ## Available Data Sources

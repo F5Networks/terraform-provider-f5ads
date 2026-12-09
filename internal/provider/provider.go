@@ -376,6 +376,7 @@ func (p *nginxaasProvider) Resources(_ context.Context) []func() resource.Resour
 		NewDeploymentResource,
 		NewAWSPrivateEndpointConnectionResource,
 		NewAWSUpstreamNetworkPeerResource,
+		NewGoogleUpstreamNetworkAttachmentResource,
 		NewConfigResource,
 		NewCertificateResource,
 	}

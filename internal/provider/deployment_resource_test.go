@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
@@ -252,6 +253,7 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "waf_enabled"),
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "waf_version"),
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "google_cloud_properties.region", "us-east1"),
+					resource.TestCheckResourceAttrSet("f5ads_deployment.test", "google_cloud_properties.project_id"),
 					resource.TestCheckResourceAttr(
 						"f5ads_deployment.test",
 						"google_cloud_properties.network_attachment",
@@ -269,6 +271,12 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 			},
 			{
 				Config: googleCloudManagedPublicEndpointDeploymentUpdateCapacity(nameSuffix),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue("f5ads_deployment.test", tfjsonpath.New("waf_version"), knownvalue.Null()),
+						plancheck.ExpectKnownValue("f5ads_deployment.test", tfjsonpath.New("private_link_service_endpoint_name"), knownvalue.Null()),
+					},
+				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "name", fmt.Sprintf("nginxacc-%d", nameSuffix)),
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "capacity", "20"),

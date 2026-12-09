@@ -68,6 +68,7 @@ func wafVersionValue(status deployments.DeploymentStatus) types.String {
 
 type GoogleCloudPropertiesModel struct {
 	Region            types.String         `tfsdk:"region"`
+	ProjectId         types.String         `tfsdk:"project_id"`
 	NetworkAttachment types.String         `tfsdk:"network_attachment"`
 	LogProjectId      types.String         `tfsdk:"log_project_id"`
 	MetricProjectId   types.String         `tfsdk:"metric_project_id"`
@@ -139,6 +140,13 @@ type AwsFrontendModel struct {
 
 type AwsPrivateEndpointModel struct {
 	PrivateLinkServiceEndpointName types.String `tfsdk:"private_link_service_endpoint_name"`
+}
+
+func googleNetworkAttachmentValue(networkAttachment *string) types.String {
+	if networkAttachment == nil || *networkAttachment == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(*networkAttachment)
 }
 
 func awsPrivateLinkServiceEndpointName(dep *deployments.Deployment) types.String {
@@ -240,11 +248,19 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							stringplanmodifier.RequiresReplace(),
 						},
 					},
-					"network_attachment": schema.StringAttribute{
-						Required:    true,
-						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment. Changing this value forces a new resource to be created.",
+					"project_id": schema.StringAttribute{
+						Computed: true,
+						Description: "Google Cloud project ID where the deployment resides. Add this project to the producer accept list " +
+							"of your network attachment to allow the deployment to connect to it.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplace(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
+						},
+					},
+					"network_attachment": schema.StringAttribute{
+						Optional:    true,
+						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity.",
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
 						},
 					},
 					"log_project_id": schema.StringAttribute{
@@ -519,8 +535,7 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 
 	if plan.GoogleCloudProperties != nil {
 		depGoogleCloudProperties := &deployments.CreateGoogleDeploymentProperties{
-			Region: plan.GoogleCloudProperties.Region.ValueString(),
-			// Required in Terraform; the generated API model represents this field as a pointer.
+			Region:            plan.GoogleCloudProperties.Region.ValueString(),
 			NetworkAttachment: plan.GoogleCloudProperties.NetworkAttachment.ValueStringPointer(),
 			LogProjectId:      plan.GoogleCloudProperties.LogProjectId.ValueStringPointer(),
 			MetricProjectId:   plan.GoogleCloudProperties.MetricProjectId.ValueStringPointer(),
@@ -655,6 +670,7 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
 	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
 	if plan.GoogleCloudProperties != nil {
+		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
 			plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint.ServiceEndpoint = types.StringValue(
 				*deploymentResponse.CloudProperties.Google.Frontend.ManagedPublicEndpoint.ServiceEndpoint)
@@ -766,9 +782,13 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 	if deploymentResponse.CloudProperties.Google != nil {
 		var googleCloudProperties GoogleCloudPropertiesModel
 		googleCloudProperties.Region = types.StringValue(deploymentResponse.CloudProperties.Google.Region)
+		googleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		googleCloudProperties.NetworkAttachment = types.StringNull()
-		if networkAttachment := deploymentResponse.CloudProperties.Google.NetworkAttachment; networkAttachment != nil {
-			googleCloudProperties.NetworkAttachment = types.StringValue(*networkAttachment)
+		// When network_attachment is omitted from the configuration, the attachment may be owned by an
+		// f5ads_google_upstream_network_attachment resource, so it is only tracked when previously managed here
+		// or when importing (no prior Google properties in state).
+		if state.GoogleCloudProperties == nil || !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			googleCloudProperties.NetworkAttachment = googleNetworkAttachmentValue(deploymentResponse.CloudProperties.Google.NetworkAttachment)
 		}
 		googleCloudProperties.LogProjectId = types.StringNull()
 		if deploymentResponse.CloudProperties.Google.LogProjectId != nil {
@@ -899,6 +919,13 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	var state deploymentResourceModel
+	diags = req.State.Get(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// Generate API request body from plan
 	// get deployment by id
 	id := plan.Id.ValueString()
@@ -989,15 +1016,25 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 			identity.WorkloadIdentityPoolProviderName = plan.GoogleCloudProperties.Identity.WorkloadIdentityPoolProviderName.ValueStringPointer()
 		}
 
+		// Omit network_attachment unless it is managed here so that an
+		// f5ads_google_upstream_network_attachment resource can own it instead.
+		var networkAttachment *string
+		if !plan.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			networkAttachment = plan.GoogleCloudProperties.NetworkAttachment.ValueStringPointer()
+		} else if state.GoogleCloudProperties != nil && !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			networkAttachment = &emptyStr
+		}
+
 		depUpdateReq.CloudProperties = &deployments.UpdateDeploymentCloudProperties{
 			Google: &deployments.UpdateGoogleDeploymentProperties{
 				Frontend: &deployments.UpdateGoogleFrontendInfo{
 					ManagedPublicEndpoint: depFrontendManagedPublicEndpoint,
 					PrivateEndpoint:       depFrontendPrivateEndpoint,
 				},
-				LogProjectId:    logProjectId,
-				MetricProjectId: metricProjectId,
-				Identity:        identity,
+				LogProjectId:      logProjectId,
+				MetricProjectId:   metricProjectId,
+				NetworkAttachment: networkAttachment,
+				Identity:          identity,
 			},
 		}
 	}
@@ -1101,6 +1138,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
 	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
 	if plan.GoogleCloudProperties != nil {
+		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
 			plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint.ServiceEndpoint = types.StringValue(
 				*deploymentResponse.CloudProperties.Google.Frontend.ManagedPublicEndpoint.ServiceEndpoint)

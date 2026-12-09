@@ -58,7 +58,8 @@ Read-Only:
 - `identity` (Attributes) Identity configuration for the deployment. (see [below for nested schema](#nestedatt--google_cloud_properties--identity))
 - `log_project_id` (String) Google Cloud project ID where F5 ADS logs will be exported. Remove this field to disable log exporting.
 - `metric_project_id` (String) Google Cloud project ID where F5 ADS metrics will be exported. Remove this field to disable metric exporting.
-- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment.
+- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment, if any.
+- `project_id` (String) Google Cloud project ID where the deployment resides. Add this project to the producer accept list of your network attachment.
 - `region` (String) Google Cloud region where the deployment is hosted (e.g. "us-east1").
 
 <a id="nestedatt--google_cloud_properties--frontend"></a>

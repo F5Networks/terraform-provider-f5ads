@@ -95,6 +95,12 @@ resource "f5ads_deployment" "managed_public_endpoint" {
 }
 
 # Example F5 ADS Google deployment with Private Endpoint.
+#
+# network_attachment is optional. Setting it here is the simplest option when the
+# network attachment accepts connections from all projects (ACCEPT_AUTOMATIC).
+# If the network attachment only accepts allowlisted projects, omit it here and
+# use the f5ads_google_upstream_network_attachment resource instead. Never
+# configure the attachment in both places.
 resource "f5ads_deployment" "private_endpoint" {
   name     = "pe-deployment"
   capacity = 20
@@ -280,7 +286,6 @@ Required:
 Required:
 
 - `frontend` (Attributes) Frontend networking configuration for the deployment. (see [below for nested schema](#nestedatt--google_cloud_properties--frontend))
-- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment. Changing this value forces a new resource to be created.
 - `region` (String) Google Cloud region where the deployment is hosted (e.g. "us-east1"). Changing this value forces a new resource to be created.
 
 Optional:
@@ -288,6 +293,11 @@ Optional:
 - `identity` (Attributes) Identity configuration for the deployment. (see [below for nested schema](#nestedatt--google_cloud_properties--identity))
 - `log_project_id` (String) Google Cloud project ID where F5 ADS logs will be exported. Remove this field to disable log exporting.
 - `metric_project_id` (String) Google Cloud project ID where F5 ADS metrics will be exported. Remove this field to disable metric exporting.
+- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity.
+
+Read-Only:
+
+- `project_id` (String) Google Cloud project ID where the deployment resides. Add this project to the producer accept list of your network attachment to allow the deployment to connect to it.
 
 <a id="nestedatt--google_cloud_properties--frontend"></a>
 ### Nested Schema for `google_cloud_properties.frontend`

@@ -252,6 +252,7 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "waf_enabled"),
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "waf_version"),
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "google_cloud_properties.region", "us-east1"),
+					resource.TestCheckResourceAttrSet("f5ads_deployment.test", "google_cloud_properties.project_id"),
 					resource.TestCheckResourceAttr(
 						"f5ads_deployment.test",
 						"google_cloud_properties.network_attachment",

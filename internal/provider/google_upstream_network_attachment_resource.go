@@ -209,12 +209,11 @@ func (r *googleUpstreamNetworkAttachmentResource) setNetworkAttachment(ctx conte
 		}
 		current := googleNetworkAttachment(dep)
 		if attach {
-			if current == attachment {
-				return nil, nil
-			}
+			// Also fail when current equals attachment: it is then owned elsewhere (typically inline on
+			// f5ads_deployment), and destroying either owner later would detach it from the other.
 			if current != "" {
 				return nil, fmt.Errorf("deployment already uses network attachment %q; remove network_attachment from the "+
-					"f5ads_deployment resource or the other f5ads_google_upstream_network_attachment resource first", current)
+					"f5ads_deployment resource, or import this resource with the deployment ID if it should manage the attachment", current)
 			}
 		} else if current != attachment {
 			return nil, nil

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
@@ -267,9 +268,17 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 				ResourceName:      "f5ads_deployment.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				// network_attachment is not populated on import.
+				ImportStateVerifyIgnore: []string{"google_cloud_properties.network_attachment"},
 			},
 			{
 				Config: googleCloudManagedPublicEndpointDeploymentUpdateCapacity(nameSuffix),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectKnownValue("f5ads_deployment.test", tfjsonpath.New("waf_version"), knownvalue.Null()),
+						plancheck.ExpectKnownValue("f5ads_deployment.test", tfjsonpath.New("private_link_service_endpoint_name"), knownvalue.Null()),
+					},
+				},
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "name", fmt.Sprintf("nginxacc-%d", nameSuffix)),
 					resource.TestCheckResourceAttr("f5ads_deployment.test", "capacity", "20"),
@@ -783,6 +792,8 @@ func TestAccDeploymentResourceGooglePrivateEndpoint(t *testing.T) {
 				ResourceName:      "f5ads_deployment.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				// network_attachment is not populated on import.
+				ImportStateVerifyIgnore: []string{"google_cloud_properties.network_attachment"},
 			},
 			{
 				Config: googleCloudPrivateEndpointDeploymentUpdateAcceptList(nameSuffix, gcpProject),

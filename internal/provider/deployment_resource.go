@@ -115,6 +115,73 @@ type AwsCloudPropertiesModel struct {
 	Identity      *AwsIdentityModel   `tfsdk:"identity"`
 	Frontend      AwsFrontendModel    `tfsdk:"frontend"`
 	Monitoring    *AwsMonitoringModel `tfsdk:"monitoring"`
+
+	TransitGatewayVpcAttachment *AwsTransitGatewayVpcAttachmentModel `tfsdk:"transit_gateway_vpc_attachment"`
+}
+
+// AwsTransitGatewayVpcAttachmentModel configures the deployment's single Transit Gateway upstream connection.
+type AwsTransitGatewayVpcAttachmentModel struct {
+	ResourceShareArn types.String `tfsdk:"resource_share_arn"`
+	TransitGatewayId types.String `tfsdk:"transit_gateway_id"`
+	VpcAttachmentId  types.String `tfsdk:"vpc_attachment_id"`
+}
+
+// transitGatewayVpcAttachmentToAPI converts the plan block to the API shape.
+func transitGatewayVpcAttachmentToAPI(m *AwsTransitGatewayVpcAttachmentModel) *deployments.AWSTransitGatewayVpcAttachment {
+	if m == nil {
+		return &deployments.AWSTransitGatewayVpcAttachment{}
+	}
+	return &deployments.AWSTransitGatewayVpcAttachment{
+		ResourceShareArn: m.ResourceShareArn.ValueString(),
+		TransitGatewayId: m.TransitGatewayId.ValueString(),
+	}
+}
+
+// transitGatewayVpcAttachmentFromAPI maps the API response to the model.
+func transitGatewayVpcAttachmentFromAPI(a *deployments.AWSTransitGatewayVpcAttachment) *AwsTransitGatewayVpcAttachmentModel {
+	if a == nil || a.TransitGatewayId == "" {
+		return nil
+	}
+	vpcAttachmentId := types.StringNull()
+	if a.VpcAttachmentId != nil && *a.VpcAttachmentId != "" {
+		vpcAttachmentId = types.StringValue(*a.VpcAttachmentId)
+	}
+	return &AwsTransitGatewayVpcAttachmentModel{
+		ResourceShareArn: types.StringValue(a.ResourceShareArn),
+		TransitGatewayId: types.StringValue(a.TransitGatewayId),
+		VpcAttachmentId:  vpcAttachmentId,
+	}
+}
+
+// vpcAttachmentIdPlanModifier keeps the prior vpc_attachment_id when the attachment inputs are unchanged,
+// and leaves it unknown when transit_gateway_id or resource_share_arn changes, because a new attachment is created.
+type vpcAttachmentIdPlanModifier struct{}
+
+func (m vpcAttachmentIdPlanModifier) Description(_ context.Context) string {
+	return "Uses the prior state value unless transit_gateway_id or resource_share_arn changes, in which case the value is unknown."
+}
+
+func (m vpcAttachmentIdPlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (m vpcAttachmentIdPlanModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.StateValue.IsNull() || req.State.Raw.IsNull() || !req.PlanValue.IsUnknown() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	parent := req.Path.ParentPath()
+	for _, name := range []string{"transit_gateway_id", "resource_share_arn"} {
+		var planValue, stateValue types.String
+		resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, parent.AtName(name), &planValue)...)
+		resp.Diagnostics.Append(req.State.GetAttribute(ctx, parent.AtName(name), &stateValue)...)
+		if resp.Diagnostics.HasError() {
+			return
+		}
+		if !planValue.Equal(stateValue) {
+			return
+		}
+	}
+	resp.PlanValue = req.StateValue
 }
 
 // AwsMonitoringModel configures exporting deployment telemetry to AWS CloudWatch.
@@ -476,6 +543,34 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							},
 						},
 					},
+					"transit_gateway_vpc_attachment": schema.SingleNestedAttribute{
+						Optional: true,
+						Description: "Connects the deployment to an AWS Transit Gateway as an upstream network. " +
+							"Remove this block to remove the Transit Gateway connection.",
+						Attributes: map[string]schema.Attribute{
+							"resource_share_arn": schema.StringAttribute{
+								Required:    true,
+								Description: "ARN of the AWS RAM resource share that shares the Transit Gateway with the F5 ADS account.",
+								Validators: []validator.String{
+									stringvalidator.LengthAtLeast(1),
+								},
+							},
+							"transit_gateway_id": schema.StringAttribute{
+								Required:    true,
+								Description: "ID of the AWS Transit Gateway to attach the deployment VPC to. Changing this value replaces the VPC attachment.",
+								Validators: []validator.String{
+									stringvalidator.LengthAtLeast(1),
+								},
+							},
+							"vpc_attachment_id": schema.StringAttribute{
+								Computed:    true,
+								Description: "ID of the Transit Gateway VPC attachment created by F5 ADS.",
+								PlanModifiers: []planmodifier.String{
+									vpcAttachmentIdPlanModifier{},
+								},
+							},
+						},
+					},
 				},
 			},
 		},
@@ -585,6 +680,10 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 		}
 		depAwsCloudProperties.Monitoring = monitoring
 
+		if plan.AwsCloudProperties.TransitGatewayVpcAttachment != nil {
+			depAwsCloudProperties.TransitGatewayVpcAttachment = transitGatewayVpcAttachmentToAPI(plan.AwsCloudProperties.TransitGatewayVpcAttachment)
+		}
+
 		if plan.AwsCloudProperties.Identity != nil {
 			depAwsCloudProperties.Identity = &deployments.CreateAWSIdentity{
 				CustomerRoleArn: plan.AwsCloudProperties.Identity.CustomerRoleArn.ValueString(),
@@ -680,6 +779,12 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 	if plan.AwsCloudProperties != nil {
 		plan.AwsCloudProperties.VpcID = types.StringValue(deploymentResponse.CloudProperties.Aws.VpcId)
 		plan.AwsCloudProperties.AccountID = types.StringValue(deploymentResponse.CloudProperties.Aws.AccountId)
+		if plan.AwsCloudProperties.TransitGatewayVpcAttachment != nil {
+			plan.AwsCloudProperties.TransitGatewayVpcAttachment.VpcAttachmentId = types.StringNull()
+			if tgw := transitGatewayVpcAttachmentFromAPI(deploymentResponse.CloudProperties.Aws.TransitGatewayVpcAttachment); tgw != nil {
+				plan.AwsCloudProperties.TransitGatewayVpcAttachment.VpcAttachmentId = tgw.VpcAttachmentId
+			}
+		}
 		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
 			plan.AwsCloudProperties.Frontend.PrivateEndpoint.PrivateLinkServiceEndpointName = plan.PrivateLinkServiceEndpointName
 		}
@@ -877,6 +982,7 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 		if priorMonitoring != nil || monitoring.Logs != nil || monitoring.Metrics != nil {
 			awsCloudProperties.Monitoring = &monitoring
 		}
+		awsCloudProperties.TransitGatewayVpcAttachment = transitGatewayVpcAttachmentFromAPI(deploymentResponse.CloudProperties.Aws.TransitGatewayVpcAttachment)
 		state.AwsCloudProperties = &awsCloudProperties
 	}
 
@@ -1052,6 +1158,8 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 					CustomerRoleArn: customerRoleArn,
 				},
 				Monitoring: monitoring,
+				// Always sent so removing the block removes the Transit Gateway connection.
+				TransitGatewayVpcAttachment: transitGatewayVpcAttachmentToAPI(plan.AwsCloudProperties.TransitGatewayVpcAttachment),
 			},
 		}
 	}
@@ -1125,6 +1233,12 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	if plan.AwsCloudProperties != nil {
 		plan.AwsCloudProperties.VpcID = types.StringValue(deploymentResponse.CloudProperties.Aws.VpcId)
 		plan.AwsCloudProperties.AccountID = types.StringValue(deploymentResponse.CloudProperties.Aws.AccountId)
+		if plan.AwsCloudProperties.TransitGatewayVpcAttachment != nil {
+			plan.AwsCloudProperties.TransitGatewayVpcAttachment.VpcAttachmentId = types.StringNull()
+			if tgw := transitGatewayVpcAttachmentFromAPI(deploymentResponse.CloudProperties.Aws.TransitGatewayVpcAttachment); tgw != nil {
+				plan.AwsCloudProperties.TransitGatewayVpcAttachment.VpcAttachmentId = tgw.VpcAttachmentId
+			}
+		}
 		if plan.AwsCloudProperties.Frontend.PrivateEndpoint != nil {
 			plan.AwsCloudProperties.Frontend.PrivateEndpoint.PrivateLinkServiceEndpointName = plan.PrivateLinkServiceEndpointName
 		}

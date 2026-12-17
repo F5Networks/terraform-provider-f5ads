@@ -1032,3 +1032,141 @@ func TestAccDeploymentResourceGoogleFrontendValidation(t *testing.T) {
 		},
 	})
 }
+
+func awsTransitGatewayConfig(nameSuffix int, tgw string) string {
+	const region = "us-east-2"
+	attachment, accepter := "", ""
+	if tgw != "" {
+		attachment = fmt.Sprintf(`transit_gateway_vpc_attachment = {
+      resource_share_arn = aws_ram_resource_share.tgw.arn
+      transit_gateway_id = aws_ec2_transit_gateway.%s.id
+    }`, tgw)
+		accepter = `
+resource "aws_ec2_transit_gateway_vpc_attachment_accepter" "test" {
+  transit_gateway_attachment_id = f5ads_deployment.test.aws_cloud_properties.transit_gateway_vpc_attachment.vpc_attachment_id
+}
+`
+	}
+	return fmt.Sprintf(`
+%[1]s
+
+%[2]s
+
+%[3]s
+
+resource "aws_ec2_transit_gateway" "first" {
+  tags = { Name = "nginxacc-tgw-first-%[4]d" }
+}
+
+resource "aws_ec2_transit_gateway" "second" {
+  tags = { Name = "nginxacc-tgw-second-%[4]d" }
+}
+
+resource "aws_ram_resource_share" "tgw" {
+  name                      = "nginxacc-tgw-%[4]d"
+  allow_external_principals = true
+  tags = {
+    Name = "nginxacc-tgw-%[4]d"
+  }
+}
+
+resource "aws_ram_resource_association" "first" {
+  resource_arn       = aws_ec2_transit_gateway.first.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "aws_ram_resource_association" "second" {
+  resource_arn       = aws_ec2_transit_gateway.second.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "aws_ram_principal_association" "dataplane" {
+  principal          = f5ads_deployment.test.aws_cloud_properties.account_id
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-%[4]d"
+  capacity                = 10
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+  aws_cloud_properties = {
+    region          = %[5]q
+    ipv4_cidr_block = "10.0.0.0/24"
+    frontend = {
+      private_endpoint = {}
+    }
+    %[6]s
+  }
+}
+%[7]s
+`, providerConfig, baseNginxConfig(), awsAcceptanceProviderConfig(region), nameSuffix, region, attachment, accepter)
+}
+
+func TestAccDeploymentResourceAWSTransitGateway(t *testing.T) {
+	nameSuffix := randomNameSuffix()
+	attachmentPath := "aws_cloud_properties.transit_gateway_vpc_attachment"
+	vpcAttachmentIDPath := tfjsonpath.New("aws_cloud_properties").AtMapKey("transit_gateway_vpc_attachment").AtMapKey("vpc_attachment_id")
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders: map[string]resource.ExternalProvider{
+			"aws": {Source: "hashicorp/aws", VersionConstraint: awsProviderVersion},
+		},
+		Steps: []resource.TestStep{
+			// Ready deployment without a Transit Gateway; both gateways are shared with its dataplane account.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", attachmentPath),
+					resource.TestCheckResourceAttrPair("aws_ram_principal_association.dataplane", "principal", "f5ads_deployment.test", "aws_cloud_properties.account_id"),
+				),
+			},
+			// Attach the existing deployment. It is Ready with a pending attachment, which is accepted in the same apply.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "first"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue("f5ads_deployment.test", vpcAttachmentIDPath),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".transit_gateway_id", "aws_ec2_transit_gateway.first", "id"),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".resource_share_arn", "aws_ram_resource_share.tgw", "arn"),
+					resource.TestCheckResourceAttrSet("f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_id", "f5ads_deployment.test", "aws_cloud_properties.vpc_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_owner_id", "f5ads_deployment.test", "aws_cloud_properties.account_id"),
+				),
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// Changing transit_gateway_id marks vpc_attachment_id unknown so the accepter is replaced.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "second"),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue("f5ads_deployment.test", vpcAttachmentIDPath),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".transit_gateway_id", "aws_ec2_transit_gateway.second", "id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "transit_gateway_id", "aws_ec2_transit_gateway.second", "id"),
+				),
+			},
+			// Removing the block removes the Transit Gateway connection.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, ""),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", attachmentPath),
+				),
+			},
+		},
+	})
+}

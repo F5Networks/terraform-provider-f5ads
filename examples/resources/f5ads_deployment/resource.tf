@@ -80,6 +80,12 @@ resource "f5ads_deployment" "managed_public_endpoint" {
 }
 
 # Example F5 ADS Google deployment with Private Endpoint.
+#
+# network_attachment is optional. Setting it here is the simplest option when the
+# network attachment accepts connections from all projects (ACCEPT_AUTOMATIC).
+# If the network attachment only accepts allowlisted projects, omit it here and
+# use the f5ads_google_upstream_network_attachment resource instead. Never
+# configure the attachment in both places.
 resource "f5ads_deployment" "private_endpoint" {
   name     = "pe-deployment"
   capacity = 20

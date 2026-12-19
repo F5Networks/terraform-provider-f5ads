@@ -127,9 +127,13 @@ func (d *deploymentDataSource) Schema(_ context.Context, _ datasource.SchemaRequ
 						Computed:    true,
 						Description: "Google Cloud region where the deployment is hosted (e.g. \"us-east1\").",
 					},
+					"project_id": schema.StringAttribute{
+						Computed:    true,
+						Description: "Google Cloud project ID where the deployment resides. Add this project to the producer accept list of your network attachment.",
+					},
 					"network_attachment": schema.StringAttribute{
 						Computed:    true,
-						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment.",
+						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment, if any.",
 					},
 					"log_project_id": schema.StringAttribute{
 						Computed:    true,
@@ -275,10 +279,8 @@ func (d *deploymentDataSource) Read(ctx context.Context, req datasource.ReadRequ
 	if deploymentResponse.CloudProperties.Google != nil {
 		var googleCloudProperties GoogleCloudPropertiesModel
 		googleCloudProperties.Region = types.StringValue(deploymentResponse.CloudProperties.Google.Region)
-		googleCloudProperties.NetworkAttachment = types.StringNull()
-		if deploymentResponse.CloudProperties.Google.NetworkAttachment != nil {
-			googleCloudProperties.NetworkAttachment = types.StringValue(*deploymentResponse.CloudProperties.Google.NetworkAttachment)
-		}
+		googleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
+		googleCloudProperties.NetworkAttachment = googleNetworkAttachmentValue(deploymentResponse.CloudProperties.Google.NetworkAttachment)
 		googleCloudProperties.LogProjectId = types.StringNull()
 		if deploymentResponse.CloudProperties.Google.LogProjectId != nil {
 			googleCloudProperties.LogProjectId = types.StringValue(*deploymentResponse.CloudProperties.Google.LogProjectId)

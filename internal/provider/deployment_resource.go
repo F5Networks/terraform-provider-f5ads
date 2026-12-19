@@ -156,6 +156,16 @@ func awsPrivateLinkServiceEndpointName(dep *deployments.Deployment) types.String
 	return types.StringNull()
 }
 
+// knownOr returns planned when it is known. Terraform requires the applied value to match a known
+// planned value, so values reported by the deployment are only used for unknown plans and are
+// otherwise picked up by the next refresh.
+func knownOr(planned, reported types.String) types.String {
+	if planned.IsUnknown() {
+		return reported
+	}
+	return planned
+}
+
 // wafVersionPlanModifier plans waf_version as null when WAF is disabled and keeps the prior
 // value while WAF stays enabled, so unrelated updates do not show it as unknown.
 type wafVersionPlanModifier struct{}
@@ -330,8 +340,9 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 						},
 					},
 					"network_attachment": schema.StringAttribute{
-						Optional:    true,
-						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity.",
+						Optional: true,
+						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity. " +
+							"Not populated on import.",
 						Validators: []validator.String{
 							stringvalidator.LengthAtLeast(1),
 						},
@@ -739,9 +750,9 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 	plan.Id = types.StringValue(deploymentResponse.Id.String())
 	plan.Cloud = types.StringValue(string(deploymentResponse.Cloud))
 	plan.NginxVersion = types.StringValue(deploymentResponse.Status.NginxTargetVersion)
-	plan.WafVersion = wafVersionValue(deploymentResponse.Status)
+	plan.WafVersion = knownOr(plan.WafVersion, wafVersionValue(deploymentResponse.Status))
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
-	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
+	plan.PrivateLinkServiceEndpointName = knownOr(plan.PrivateLinkServiceEndpointName, awsPrivateLinkServiceEndpointName(deploymentResponse))
 	if plan.GoogleCloudProperties != nil {
 		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
@@ -857,10 +868,10 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 		googleCloudProperties.Region = types.StringValue(deploymentResponse.CloudProperties.Google.Region)
 		googleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		googleCloudProperties.NetworkAttachment = types.StringNull()
-		// When network_attachment is omitted from the configuration, the attachment may be owned by an
-		// f5ads_google_upstream_network_attachment resource, so it is only tracked when previously managed here
-		// or when importing (no prior Google properties in state).
-		if state.GoogleCloudProperties == nil || !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
+		// The attachment may be owned by an f5ads_google_upstream_network_attachment resource, so it is only
+		// tracked when previously managed here. It is not recorded on import, otherwise a configuration
+		// without network_attachment would plan to detach an attachment owned by that resource.
+		if state.GoogleCloudProperties != nil && !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
 			googleCloudProperties.NetworkAttachment = googleNetworkAttachmentValue(deploymentResponse.CloudProperties.Google.NetworkAttachment)
 		}
 		googleCloudProperties.LogProjectId = types.StringNull()
@@ -1167,7 +1178,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 
 	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(current *deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
-		return preserveAWSPrivateEndpointAllowlist(depUpdateReq, current), nil
+		return preserveAWSPrivateEndpointAllowlist(omitUnchangedNetworkAttachment(depUpdateReq, current), current), nil
 	}, false)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -1207,9 +1218,9 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	plan.Id = types.StringValue(deploymentResponse.Id.String())
 	plan.Cloud = types.StringValue(string(deploymentResponse.Cloud))
 	plan.NginxVersion = types.StringValue(deploymentResponse.Status.NginxTargetVersion)
-	plan.WafVersion = wafVersionValue(deploymentResponse.Status)
+	plan.WafVersion = knownOr(plan.WafVersion, wafVersionValue(deploymentResponse.Status))
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
-	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
+	plan.PrivateLinkServiceEndpointName = knownOr(plan.PrivateLinkServiceEndpointName, awsPrivateLinkServiceEndpointName(deploymentResponse))
 	if plan.GoogleCloudProperties != nil {
 		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
@@ -1470,6 +1481,21 @@ func (r *deploymentResource) ValidateConfig(
 			}
 		}
 	}
+}
+
+// omitUnchangedNetworkAttachment drops network_attachment from the request when the deployment already uses
+// that value, for example on the first apply after importing a deployment with an inline attachment.
+func omitUnchangedNetworkAttachment(req deployments.DeploymentUpdateRequest, current *deployments.Deployment) deployments.DeploymentUpdateRequest {
+	if req.CloudProperties == nil || req.CloudProperties.Google == nil || req.CloudProperties.Google.NetworkAttachment == nil ||
+		*req.CloudProperties.Google.NetworkAttachment != googleNetworkAttachment(current) {
+		return req
+	}
+	google := *req.CloudProperties.Google
+	google.NetworkAttachment = nil
+	cloudProperties := *req.CloudProperties
+	cloudProperties.Google = &google
+	req.CloudProperties = &cloudProperties
+	return req
 }
 
 // preserveAWSPrivateEndpointAllowlist echoes the live allowlist because the API clears it when a private_endpoint

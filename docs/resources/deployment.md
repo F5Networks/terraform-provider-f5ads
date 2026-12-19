@@ -293,7 +293,7 @@ Optional:
 - `identity` (Attributes) Identity configuration for the deployment. (see [below for nested schema](#nestedatt--google_cloud_properties--identity))
 - `log_project_id` (String) Google Cloud project ID where F5 ADS logs will be exported. Remove this field to disable log exporting.
 - `metric_project_id` (String) Google Cloud project ID where F5 ADS metrics will be exported. Remove this field to disable metric exporting.
-- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity.
+- `network_attachment` (String) Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity. Not populated on import.
 
 Read-Only:
 

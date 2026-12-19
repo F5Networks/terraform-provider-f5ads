@@ -268,6 +268,8 @@ func TestAccDeploymentResourceGoogleManagedPublicEndpoint(t *testing.T) {
 				ResourceName:      "f5ads_deployment.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				// network_attachment is not populated on import.
+				ImportStateVerifyIgnore: []string{"google_cloud_properties.network_attachment"},
 			},
 			{
 				Config: googleCloudManagedPublicEndpointDeploymentUpdateCapacity(nameSuffix),
@@ -790,6 +792,8 @@ func TestAccDeploymentResourceGooglePrivateEndpoint(t *testing.T) {
 				ResourceName:      "f5ads_deployment.test",
 				ImportState:       true,
 				ImportStateVerify: true,
+				// network_attachment is not populated on import.
+				ImportStateVerifyIgnore: []string{"google_cloud_properties.network_attachment"},
 			},
 			{
 				Config: googleCloudPrivateEndpointDeploymentUpdateAcceptList(nameSuffix, gcpProject),

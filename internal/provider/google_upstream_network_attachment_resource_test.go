@@ -3,12 +3,22 @@ package provider
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 )
 
-func googleUpstreamNetworkAttachmentConfig(nameSuffix int, attach bool) string {
+// googleUpstreamNetworkAttachmentConfig builds the test configuration. With inline set, the
+// attachment accepts all projects and is also set inline on the deployment, which must conflict.
+func googleUpstreamNetworkAttachmentConfig(nameSuffix int, attach, inline bool) string {
+	networkAttachment := "null"
+	attachmentAccess := `connection_preference = "ACCEPT_MANUAL"
+  producer_accept_lists = [f5ads_deployment.test.google_cloud_properties.project_id]`
+	if inline {
+		networkAttachment = "google_compute_network_attachment.default.id"
+		attachmentAccess = `connection_preference = "ACCEPT_AUTOMATIC"`
+	}
 	config := fmt.Sprintf(`
 %s
 
@@ -37,7 +47,8 @@ resource "f5ads_deployment" "test" {
   nginx_config_id         = f5ads_configuration.test.id
   nginx_config_version_id = f5ads_configuration.test.latest_version_id
   google_cloud_properties = {
-    region = "us-east1"
+    region             = "us-east1"
+    network_attachment = %[4]s
     frontend = {
       private_endpoint = {}
     }
@@ -47,10 +58,9 @@ resource "f5ads_deployment" "test" {
 resource "google_compute_network_attachment" "default" {
   name                  = "nginxacc-na-%[3]d"
   subnetworks           = [google_compute_subnetwork.default.id]
-  connection_preference = "ACCEPT_MANUAL"
-  producer_accept_lists = [f5ads_deployment.test.google_cloud_properties.project_id]
+  %[5]s
 }
-`, providerConfig, baseNginxConfig(), nameSuffix)
+`, providerConfig, baseNginxConfig(), nameSuffix, networkAttachment, attachmentAccess)
 	if attach {
 		config += `
 resource "f5ads_google_upstream_network_attachment" "test" {
@@ -73,14 +83,14 @@ func TestAccGoogleUpstreamNetworkAttachment(t *testing.T) {
 		},
 		Steps: []resource.TestStep{
 			{
-				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, false),
+				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, false, false),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrSet("f5ads_deployment.test", "google_cloud_properties.project_id"),
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "google_cloud_properties.network_attachment"),
 				),
 			},
 			{
-				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, true),
+				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, true, false),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttrPair("f5ads_google_upstream_network_attachment.test", "id", "f5ads_deployment.test", "id"),
 					resource.TestCheckResourceAttr("f5ads_google_upstream_network_attachment.test", "network_attachment", attachment),
@@ -93,10 +103,22 @@ func TestAccGoogleUpstreamNetworkAttachment(t *testing.T) {
 				ImportStateVerify: true,
 			},
 			{
-				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, false),
+				// Importing the deployment while the upstream resource owns the attachment must not
+				// record network_attachment, otherwise the next plan would detach it.
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			{
+				Config: googleUpstreamNetworkAttachmentConfig(nameSuffix, false, false),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckNoResourceAttr("f5ads_deployment.test", "google_cloud_properties.network_attachment"),
 				),
+			},
+			{
+				// Setting the same attachment inline and on the upstream resource is rejected.
+				Config:      googleUpstreamNetworkAttachmentConfig(nameSuffix, true, true),
+				ExpectError: regexp.MustCompile(`deployment already uses network attachment`),
 			},
 		},
 	})

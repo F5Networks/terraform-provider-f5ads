@@ -6,8 +6,11 @@ import (
 	"regexp"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-testing/compare"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
+	"github.com/hashicorp/terraform-plugin-testing/knownvalue"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/hashicorp/terraform-plugin-testing/statecheck"
 	"github.com/hashicorp/terraform-plugin-testing/tfjsonpath"
 )
 
@@ -1028,6 +1031,297 @@ func TestAccDeploymentResourceGoogleFrontendValidation(t *testing.T) {
 				Config:             googleCloudDeploymentWithUnknownIdentity(),
 				PlanOnly:           true,
 				ExpectNonEmptyPlan: true,
+			},
+		},
+	})
+}
+
+// awsTransitGatewayOnCreateConfig creates a deployment attached to a pre-shared gateway and accepts the attachment.
+func awsTransitGatewayOnCreateConfig(nameSuffix int, gatewayID, shareARN string, capacity int) string {
+	const region = "us-west-2"
+	return fmt.Sprintf(`
+%[1]s
+%[2]s
+%[3]s
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-%[4]d"
+  capacity                = %[8]d
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+  aws_cloud_properties = {
+    region          = %[5]q
+    ipv4_cidr_block = "10.0.0.0/24"
+    frontend        = { private_endpoint = {} }
+    transit_gateway_vpc_attachment = {
+      transit_gateway_id = %[6]q
+      resource_share_arn = %[7]q
+    }
+  }
+}
+
+resource "aws_ec2_transit_gateway_vpc_attachment_accepter" "test" {
+  transit_gateway_attachment_id = f5ads_deployment.test.aws_cloud_properties.transit_gateway_vpc_attachment.vpc_attachment_id
+}
+`, providerConfig, baseNginxConfig(), awsAcceptanceProviderConfig(region), nameSuffix, region, gatewayID, shareARN, capacity)
+}
+
+// A create-time attachment needs a gateway shared before the deployment exists.
+func TestAccDeploymentResourceAWSTransitGatewayOnCreate(t *testing.T) {
+	gatewayID := os.Getenv("AWS_TGW_ID")
+	shareARN := os.Getenv("AWS_TGW_SHARE_ARN")
+	if gatewayID == "" || shareARN == "" {
+		t.Skip("AWS_TGW_ID and AWS_TGW_SHARE_ARN are required for a pre-shared gateway")
+	}
+	nameSuffix := randomNameSuffix()
+	const attachmentPath = "aws_cloud_properties.transit_gateway_vpc_attachment"
+	vpcAttachmentIDPath := tfjsonpath.New("aws_cloud_properties").AtMapKey("transit_gateway_vpc_attachment").AtMapKey("vpc_attachment_id")
+
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders: map[string]resource.ExternalProvider{
+			"aws": {Source: "hashicorp/aws", VersionConstraint: awsProviderVersion},
+		},
+		Steps: []resource.TestStep{
+			// Create the deployment with the attachment. It is Ready with a pending attachment, which is accepted in the same apply.
+			// Leave the attachment in place for the test harness to destroy with the deployment.
+			{
+				Config: awsTransitGatewayOnCreateConfig(nameSuffix, gatewayID, shareARN, 10),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionCreate),
+						plancheck.ExpectUnknownValue("f5ads_deployment.test", vpcAttachmentIDPath),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("f5ads_deployment.test", attachmentPath+".transit_gateway_id", gatewayID),
+					resource.TestCheckResourceAttr("f5ads_deployment.test", attachmentPath+".resource_share_arn", shareARN),
+					resource.TestMatchResourceAttr("f5ads_deployment.test", attachmentPath+".vpc_attachment_id", regexp.MustCompile(`^tgw-attach-.+`)),
+					resource.TestCheckResourceAttr("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "transit_gateway_id", gatewayID),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_id", "f5ads_deployment.test", "aws_cloud_properties.vpc_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_owner_id", "f5ads_deployment.test", "aws_cloud_properties.account_id"),
+				),
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// An unrelated change (capacity) must keep vpc_attachment_id known, so the accepter does not drift.
+			{
+				Config:             awsTransitGatewayOnCreateConfig(nameSuffix, gatewayID, shareARN, 20),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue("f5ads_deployment.test", vpcAttachmentIDPath, knownvalue.StringRegexp(regexp.MustCompile(`^tgw-attach-.+`))),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionNoop),
+					},
+				},
+			},
+		},
+	})
+}
+
+const awsTGWShareARN = "aws_ram_resource_share.tgw.arn"
+
+func awsTransitGatewayConfig(nameSuffix int, tgw, shareARNExpr string, capacity int) string {
+	const region = "us-west-2"
+	attachment, accepter := "", ""
+	if tgw != "" {
+		attachment = fmt.Sprintf(`transit_gateway_vpc_attachment = {
+      resource_share_arn = %s
+      transit_gateway_id = aws_ec2_transit_gateway.%s.id
+    }`, shareARNExpr, tgw)
+		accepter = `
+resource "aws_ec2_transit_gateway_vpc_attachment_accepter" "test" {
+  transit_gateway_attachment_id = f5ads_deployment.test.aws_cloud_properties.transit_gateway_vpc_attachment.vpc_attachment_id
+}
+`
+	}
+	return fmt.Sprintf(`
+%[1]s
+
+%[2]s
+
+%[3]s
+
+resource "aws_ec2_transit_gateway" "first" {
+  tags = { Name = "nginxacc-tgw-first-%[4]d" }
+}
+
+resource "aws_ec2_transit_gateway" "second" {
+  tags = { Name = "nginxacc-tgw-second-%[4]d" }
+}
+
+resource "aws_ram_resource_share" "tgw" {
+  name                      = "nginxacc-tgw-%[4]d"
+  allow_external_principals = true
+  tags = {
+    Name = "nginxacc-tgw-%[4]d"
+  }
+}
+
+resource "aws_ram_resource_association" "first" {
+  resource_arn       = aws_ec2_transit_gateway.first.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "aws_ram_resource_association" "second" {
+  resource_arn       = aws_ec2_transit_gateway.second.arn
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+resource "aws_ram_principal_association" "dataplane" {
+  principal          = f5ads_deployment.test.aws_cloud_properties.account_id
+  resource_share_arn = aws_ram_resource_share.tgw.arn
+}
+
+# A second share of the first gateway, used to change only resource_share_arn.
+resource "aws_ram_resource_share" "tgw_alt" {
+  name                      = "nginxacc-tgw-alt-%[4]d"
+  allow_external_principals = true
+  tags = {
+    Name = "nginxacc-tgw-alt-%[4]d"
+  }
+}
+
+resource "aws_ram_resource_association" "first_alt" {
+  resource_arn       = aws_ec2_transit_gateway.first.arn
+  resource_share_arn = aws_ram_resource_share.tgw_alt.arn
+}
+
+resource "aws_ram_principal_association" "dataplane_alt" {
+  principal          = f5ads_deployment.test.aws_cloud_properties.account_id
+  resource_share_arn = aws_ram_resource_share.tgw_alt.arn
+}
+
+resource "f5ads_deployment" "test" {
+  name                    = "nginxacc-%[4]d"
+  capacity                = %[8]d
+  nginx_config_id         = f5ads_configuration.test.id
+  nginx_config_version_id = f5ads_configuration.test.latest_version_id
+  aws_cloud_properties = {
+    region          = %[5]q
+    ipv4_cidr_block = "10.0.0.0/24"
+    frontend = {
+      private_endpoint = {}
+    }
+    %[6]s
+  }
+}
+%[7]s
+`, providerConfig, baseNginxConfig(), awsAcceptanceProviderConfig(region), nameSuffix, region, attachment, accepter, capacity)
+}
+
+func TestAccDeploymentResourceAWSTransitGateway(t *testing.T) {
+	nameSuffix := randomNameSuffix()
+	attachmentPath := "aws_cloud_properties.transit_gateway_vpc_attachment"
+	vpcAttachmentIDPath := tfjsonpath.New("aws_cloud_properties").AtMapKey("transit_gateway_vpc_attachment").AtMapKey("vpc_attachment_id")
+	attachmentIDSame := statecheck.CompareValue(compare.ValuesSame())
+	resource.ParallelTest(t, resource.TestCase{
+		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+		ExternalProviders: map[string]resource.ExternalProvider{
+			"aws": {Source: "hashicorp/aws", VersionConstraint: awsProviderVersion},
+		},
+		Steps: []resource.TestStep{
+			// Ready deployment without a Transit Gateway; both gateways are shared with its dataplane account.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "", awsTGWShareARN, 10),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", attachmentPath),
+					resource.TestCheckResourceAttrPair("aws_ram_principal_association.dataplane", "principal", "f5ads_deployment.test", "aws_cloud_properties.account_id"),
+				),
+			},
+			// Attach the existing deployment. It is Ready with a pending attachment, which is accepted in the same apply.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "first", awsTGWShareARN, 10),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue("f5ads_deployment.test", vpcAttachmentIDPath),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".transit_gateway_id", "aws_ec2_transit_gateway.first", "id"),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".resource_share_arn", "aws_ram_resource_share.tgw", "arn"),
+					resource.TestCheckResourceAttrSet("f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_id", "f5ads_deployment.test", "aws_cloud_properties.vpc_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "vpc_owner_id", "f5ads_deployment.test", "aws_cloud_properties.account_id"),
+				),
+				ConfigStateChecks: []statecheck.StateCheck{
+					attachmentIDSame.AddStateValue("f5ads_deployment.test", vpcAttachmentIDPath),
+				},
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// Changing only resource_share_arn keeps the existing attachment, so the accepter is untouched.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "first", "aws_ram_resource_share.tgw_alt.arn", 10),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue("f5ads_deployment.test", vpcAttachmentIDPath, knownvalue.StringRegexp(regexp.MustCompile(`^tgw-attach-.+`))),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionNoop),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".resource_share_arn", "aws_ram_resource_share.tgw_alt", "arn"),
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".transit_gateway_id", "aws_ec2_transit_gateway.first", "id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+				),
+				ConfigStateChecks: []statecheck.StateCheck{
+					attachmentIDSame.AddStateValue("f5ads_deployment.test", vpcAttachmentIDPath),
+				},
+			},
+			{
+				ResourceName:      "f5ads_deployment.test",
+				ImportState:       true,
+				ImportStateVerify: true,
+			},
+			// An unrelated change (capacity) must keep vpc_attachment_id known, so the accepter does not drift.
+			// Keep the share from the previous step so capacity is the only change.
+			{
+				Config:             awsTransitGatewayConfig(nameSuffix, "first", "aws_ram_resource_share.tgw_alt.arn", 20),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PostApplyPreRefresh: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectKnownValue("f5ads_deployment.test", vpcAttachmentIDPath, knownvalue.StringRegexp(regexp.MustCompile(`^tgw-attach-.+`))),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionNoop),
+					},
+				},
+			},
+			// Changing transit_gateway_id marks vpc_attachment_id unknown so the accepter is replaced.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "second", awsTGWShareARN, 10),
+				ConfigPlanChecks: resource.ConfigPlanChecks{
+					PreApply: []plancheck.PlanCheck{
+						plancheck.ExpectResourceAction("f5ads_deployment.test", plancheck.ResourceActionUpdate),
+						plancheck.ExpectUnknownValue("f5ads_deployment.test", vpcAttachmentIDPath),
+						plancheck.ExpectResourceAction("aws_ec2_transit_gateway_vpc_attachment_accepter.test", plancheck.ResourceActionDestroyBeforeCreate),
+					},
+				},
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttrPair("f5ads_deployment.test", attachmentPath+".transit_gateway_id", "aws_ec2_transit_gateway.second", "id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "id", "f5ads_deployment.test", attachmentPath+".vpc_attachment_id"),
+					resource.TestCheckResourceAttrPair("aws_ec2_transit_gateway_vpc_attachment_accepter.test", "transit_gateway_id", "aws_ec2_transit_gateway.second", "id"),
+				),
+			},
+			// Removing the block removes the Transit Gateway connection.
+			{
+				Config: awsTransitGatewayConfig(nameSuffix, "", awsTGWShareARN, 10),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckNoResourceAttr("f5ads_deployment.test", attachmentPath),
+				),
 			},
 		},
 	})

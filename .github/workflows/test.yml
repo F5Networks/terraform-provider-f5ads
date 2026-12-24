@@ -80,4 +80,6 @@ jobs:
           AWS_SECRETS_ROLE_ARN: ${{ secrets.AWS_SECRETS_ROLE_ARN }}
           AWS_SECRET_ARN: ${{ secrets.AWS_SECRET_ARN }}
           AWS_LOGGING_ROLE_ARN: ${{ secrets.AWS_LOGGING_ROLE_ARN }}
+          AWS_TGW_ID: ${{ secrets.AWS_TGW_ID }}
+          AWS_TGW_SHARE_ARN: ${{ secrets.AWS_TGW_SHARE_ARN }}
         run: make testacc

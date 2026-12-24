@@ -139,3 +139,27 @@ resource "f5ads_deployment" "aws_managed_public_endpoint" {
     }
   }
 }
+
+# Example F5 ADS AWS deployment with a Transit Gateway upstream connection.
+resource "f5ads_deployment" "aws_transit_gateway" {
+  name                    = "aws-tgw-deployment"
+  capacity                = 20
+  nginx_config_id         = f5ads_configuration.example.id
+  nginx_config_version_id = f5ads_configuration.example.latest_version_id
+
+  aws_cloud_properties = {
+    region          = "us-east-1"
+    ipv4_cidr_block = "10.0.0.0/24"
+    frontend = {
+      private_endpoint = {}
+    }
+    transit_gateway_vpc_attachment = {
+      resource_share_arn = "arn:aws:ram:us-east-1:123456789012:resource-share/11111111-2222-3333-4444-555555555555"
+      transit_gateway_id = "tgw-0123456789abcdef0"
+    }
+  }
+}
+
+resource "aws_ec2_transit_gateway_vpc_attachment_accepter" "f5ads" {
+  transit_gateway_attachment_id = f5ads_deployment.aws_transit_gateway.aws_cloud_properties.transit_gateway_vpc_attachment.vpc_attachment_id
+}

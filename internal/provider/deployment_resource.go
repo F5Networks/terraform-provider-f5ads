@@ -68,6 +68,7 @@ func wafVersionValue(status deployments.DeploymentStatus) types.String {
 
 type GoogleCloudPropertiesModel struct {
 	Region            types.String         `tfsdk:"region"`
+	ProjectId         types.String         `tfsdk:"project_id"`
 	NetworkAttachment types.String         `tfsdk:"network_attachment"`
 	LogProjectId      types.String         `tfsdk:"log_project_id"`
 	MetricProjectId   types.String         `tfsdk:"metric_project_id"`
@@ -141,11 +142,98 @@ type AwsPrivateEndpointModel struct {
 	PrivateLinkServiceEndpointName types.String `tfsdk:"private_link_service_endpoint_name"`
 }
 
+func googleNetworkAttachmentValue(networkAttachment *string) types.String {
+	if networkAttachment == nil || *networkAttachment == "" {
+		return types.StringNull()
+	}
+	return types.StringValue(*networkAttachment)
+}
+
 func awsPrivateLinkServiceEndpointName(dep *deployments.Deployment) types.String {
 	if dep.CloudProperties.Aws != nil && dep.CloudProperties.Aws.Frontend.PrivateEndpoint != nil {
 		return types.StringPointerValue(dep.CloudProperties.Aws.Frontend.PrivateEndpoint.PrivateLinkServiceEndpointName)
 	}
 	return types.StringNull()
+}
+
+// knownOr returns planned when it is known. Terraform requires the applied value to match a known
+// planned value, so values reported by the deployment are only used for unknown plans and are
+// otherwise picked up by the next refresh.
+func knownOr(planned, reported types.String) types.String {
+	if planned.IsUnknown() {
+		return reported
+	}
+	return planned
+}
+
+// wafVersionPlanModifier plans waf_version as null when WAF is disabled and keeps the prior
+// value while WAF stays enabled, so unrelated updates do not show it as unknown.
+type wafVersionPlanModifier struct{}
+
+func (wafVersionPlanModifier) Description(_ context.Context) string {
+	return "plans null when WAF is disabled and uses the prior state value while WAF stays enabled"
+}
+
+func (m wafVersionPlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (wafVersionPlanModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() || !req.PlanValue.IsUnknown() {
+		return
+	}
+	var planWaf, stateWaf types.Bool
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("waf_enabled"), &planWaf)...)
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("waf_enabled"), &stateWaf)...)
+	if resp.Diagnostics.HasError() || planWaf.IsUnknown() {
+		return
+	}
+	switch {
+	case !planWaf.ValueBool():
+		resp.PlanValue = types.StringNull()
+	case stateWaf.ValueBool() && !req.StateValue.IsNull():
+		resp.PlanValue = req.StateValue
+	}
+}
+
+// awsPrivateLinkServiceEndpointNamePlanModifier plans private_link_service_endpoint_name as null
+// when no AWS private endpoint is configured and otherwise keeps a non-null prior value.
+type awsPrivateLinkServiceEndpointNamePlanModifier struct{}
+
+func (awsPrivateLinkServiceEndpointNamePlanModifier) Description(_ context.Context) string {
+	return "plans null without an AWS private endpoint and otherwise uses the non-null prior state value"
+}
+
+func (m awsPrivateLinkServiceEndpointNamePlanModifier) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (awsPrivateLinkServiceEndpointNamePlanModifier) PlanModifyString(ctx context.Context, req planmodifier.StringRequest, resp *planmodifier.StringResponse) {
+	if req.Plan.Raw.IsNull() || !req.PlanValue.IsUnknown() {
+		return
+	}
+	var awsProps types.Object
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("aws_cloud_properties"), &awsProps)...)
+	if resp.Diagnostics.HasError() || awsProps.IsUnknown() {
+		return
+	}
+	if awsProps.IsNull() {
+		resp.PlanValue = types.StringNull()
+		return
+	}
+	var privateEndpoint types.Object
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx,
+		path.Root("aws_cloud_properties").AtName("frontend").AtName("private_endpoint"), &privateEndpoint)...)
+	if resp.Diagnostics.HasError() || privateEndpoint.IsUnknown() {
+		return
+	}
+	if privateEndpoint.IsNull() {
+		resp.PlanValue = types.StringNull()
+		return
+	}
+	if !req.StateValue.IsNull() {
+		resp.PlanValue = req.StateValue
+	}
 }
 
 // Metadata returns the name of the resource.
@@ -163,7 +251,7 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed:    true,
 				Description: "AWS PrivateLink service endpoint name for a private frontend. Use as the service_name of an AWS VPC endpoint.",
 				PlanModifiers: []planmodifier.String{
-					stringplanmodifier.UseNonNullStateForUnknown(),
+					awsPrivateLinkServiceEndpointNamePlanModifier{},
 				},
 			},
 			"name": schema.StringAttribute{
@@ -220,6 +308,9 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 				Computed: true,
 				Description: "Version of F5 WAF for NGINX running on the deployment. " +
 					"Only populated when WAF is enabled and the version has been reported by the deployment.",
+				PlanModifiers: []planmodifier.String{
+					wafVersionPlanModifier{},
+				},
 			},
 			"nginx_config_id": schema.StringAttribute{
 				Required:    true,
@@ -240,11 +331,20 @@ func (r *deploymentResource) Schema(_ context.Context, _ resource.SchemaRequest,
 							stringplanmodifier.RequiresReplace(),
 						},
 					},
-					"network_attachment": schema.StringAttribute{
-						Required:    true,
-						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment. Changing this value forces a new resource to be created.",
+					"project_id": schema.StringAttribute{
+						Computed: true,
+						Description: "Google Cloud project ID where the deployment resides. Add this project to the producer accept list " +
+							"of your network attachment to allow the deployment to connect to it.",
 						PlanModifiers: []planmodifier.String{
-							stringplanmodifier.RequiresReplace(),
+							stringplanmodifier.UseNonNullStateForUnknown(),
+						},
+					},
+					"network_attachment": schema.StringAttribute{
+						Optional: true,
+						Description: "Fully-qualified resource name of the Google Cloud network attachment used by the deployment for upstream connectivity. " +
+							"Not populated on import.",
+						Validators: []validator.String{
+							stringvalidator.LengthAtLeast(1),
 						},
 					},
 					"log_project_id": schema.StringAttribute{
@@ -519,8 +619,7 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 
 	if plan.GoogleCloudProperties != nil {
 		depGoogleCloudProperties := &deployments.CreateGoogleDeploymentProperties{
-			Region: plan.GoogleCloudProperties.Region.ValueString(),
-			// Required in Terraform; the generated API model represents this field as a pointer.
+			Region:            plan.GoogleCloudProperties.Region.ValueString(),
 			NetworkAttachment: plan.GoogleCloudProperties.NetworkAttachment.ValueStringPointer(),
 			LogProjectId:      plan.GoogleCloudProperties.LogProjectId.ValueStringPointer(),
 			MetricProjectId:   plan.GoogleCloudProperties.MetricProjectId.ValueStringPointer(),
@@ -651,10 +750,11 @@ func (r *deploymentResource) Create(ctx context.Context, req resource.CreateRequ
 	plan.Id = types.StringValue(deploymentResponse.Id.String())
 	plan.Cloud = types.StringValue(string(deploymentResponse.Cloud))
 	plan.NginxVersion = types.StringValue(deploymentResponse.Status.NginxTargetVersion)
-	plan.WafVersion = wafVersionValue(deploymentResponse.Status)
+	plan.WafVersion = knownOr(plan.WafVersion, wafVersionValue(deploymentResponse.Status))
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
-	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
+	plan.PrivateLinkServiceEndpointName = knownOr(plan.PrivateLinkServiceEndpointName, awsPrivateLinkServiceEndpointName(deploymentResponse))
 	if plan.GoogleCloudProperties != nil {
+		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
 			plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint.ServiceEndpoint = types.StringValue(
 				*deploymentResponse.CloudProperties.Google.Frontend.ManagedPublicEndpoint.ServiceEndpoint)
@@ -766,9 +866,13 @@ func (r *deploymentResource) Read(ctx context.Context, req resource.ReadRequest,
 	if deploymentResponse.CloudProperties.Google != nil {
 		var googleCloudProperties GoogleCloudPropertiesModel
 		googleCloudProperties.Region = types.StringValue(deploymentResponse.CloudProperties.Google.Region)
+		googleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		googleCloudProperties.NetworkAttachment = types.StringNull()
-		if networkAttachment := deploymentResponse.CloudProperties.Google.NetworkAttachment; networkAttachment != nil {
-			googleCloudProperties.NetworkAttachment = types.StringValue(*networkAttachment)
+		// The attachment may be owned by an f5ads_google_upstream_network_attachment resource, so it is only
+		// tracked when previously managed here. It is not recorded on import, otherwise a configuration
+		// without network_attachment would plan to detach an attachment owned by that resource.
+		if state.GoogleCloudProperties != nil && !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			googleCloudProperties.NetworkAttachment = googleNetworkAttachmentValue(deploymentResponse.CloudProperties.Google.NetworkAttachment)
 		}
 		googleCloudProperties.LogProjectId = types.StringNull()
 		if deploymentResponse.CloudProperties.Google.LogProjectId != nil {
@@ -899,6 +1003,13 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 		return
 	}
 
+	var state deploymentResourceModel
+	diags = req.State.Get(ctx, &state)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
 	// Generate API request body from plan
 	// get deployment by id
 	id := plan.Id.ValueString()
@@ -989,15 +1100,25 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 			identity.WorkloadIdentityPoolProviderName = plan.GoogleCloudProperties.Identity.WorkloadIdentityPoolProviderName.ValueStringPointer()
 		}
 
+		// Omit network_attachment unless it is managed here so that an
+		// f5ads_google_upstream_network_attachment resource can own it instead.
+		var networkAttachment *string
+		if !plan.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			networkAttachment = plan.GoogleCloudProperties.NetworkAttachment.ValueStringPointer()
+		} else if state.GoogleCloudProperties != nil && !state.GoogleCloudProperties.NetworkAttachment.IsNull() {
+			networkAttachment = &emptyStr
+		}
+
 		depUpdateReq.CloudProperties = &deployments.UpdateDeploymentCloudProperties{
 			Google: &deployments.UpdateGoogleDeploymentProperties{
 				Frontend: &deployments.UpdateGoogleFrontendInfo{
 					ManagedPublicEndpoint: depFrontendManagedPublicEndpoint,
 					PrivateEndpoint:       depFrontendPrivateEndpoint,
 				},
-				LogProjectId:    logProjectId,
-				MetricProjectId: metricProjectId,
-				Identity:        identity,
+				LogProjectId:      logProjectId,
+				MetricProjectId:   metricProjectId,
+				NetworkAttachment: networkAttachment,
+				Identity:          identity,
 			},
 		}
 	}
@@ -1057,7 +1178,7 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	}
 
 	dep, err := updateDeploymentWithETag(ctx, r.client, *deploymentObjectID, func(current *deployments.Deployment) (*deployments.DeploymentUpdateRequest, error) {
-		return preserveAWSPrivateEndpointAllowlist(depUpdateReq, current), nil
+		return preserveAWSPrivateEndpointAllowlist(omitUnchangedNetworkAttachment(depUpdateReq, current), current), nil
 	}, false)
 	if err != nil {
 		resp.Diagnostics.AddError(
@@ -1097,10 +1218,11 @@ func (r *deploymentResource) Update(ctx context.Context, req resource.UpdateRequ
 	plan.Id = types.StringValue(deploymentResponse.Id.String())
 	plan.Cloud = types.StringValue(string(deploymentResponse.Cloud))
 	plan.NginxVersion = types.StringValue(deploymentResponse.Status.NginxTargetVersion)
-	plan.WafVersion = wafVersionValue(deploymentResponse.Status)
+	plan.WafVersion = knownOr(plan.WafVersion, wafVersionValue(deploymentResponse.Status))
 	plan.OrganizationID = types.StringValue(deploymentResponse.OrganizationId.String())
-	plan.PrivateLinkServiceEndpointName = awsPrivateLinkServiceEndpointName(deploymentResponse)
+	plan.PrivateLinkServiceEndpointName = knownOr(plan.PrivateLinkServiceEndpointName, awsPrivateLinkServiceEndpointName(deploymentResponse))
 	if plan.GoogleCloudProperties != nil {
+		plan.GoogleCloudProperties.ProjectId = types.StringValue(deploymentResponse.CloudProperties.Google.ProjectId)
 		if plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint != nil {
 			plan.GoogleCloudProperties.Frontend.ManagedPublicEndpoint.ServiceEndpoint = types.StringValue(
 				*deploymentResponse.CloudProperties.Google.Frontend.ManagedPublicEndpoint.ServiceEndpoint)
@@ -1359,6 +1481,21 @@ func (r *deploymentResource) ValidateConfig(
 			}
 		}
 	}
+}
+
+// omitUnchangedNetworkAttachment drops network_attachment from the request when the deployment already uses
+// that value, for example on the first apply after importing a deployment with an inline attachment.
+func omitUnchangedNetworkAttachment(req deployments.DeploymentUpdateRequest, current *deployments.Deployment) deployments.DeploymentUpdateRequest {
+	if req.CloudProperties == nil || req.CloudProperties.Google == nil || req.CloudProperties.Google.NetworkAttachment == nil ||
+		*req.CloudProperties.Google.NetworkAttachment != googleNetworkAttachment(current) {
+		return req
+	}
+	google := *req.CloudProperties.Google
+	google.NetworkAttachment = nil
+	cloudProperties := *req.CloudProperties
+	cloudProperties.Google = &google
+	req.CloudProperties = &cloudProperties
+	return req
 }
 
 // preserveAWSPrivateEndpointAllowlist echoes the live allowlist because the API clears it when a private_endpoint

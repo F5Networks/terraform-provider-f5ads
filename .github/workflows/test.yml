@@ -80,4 +80,5 @@ jobs:
           AWS_SECRETS_ROLE_ARN: ${{ secrets.AWS_SECRETS_ROLE_ARN }}
           AWS_SECRET_ARN: ${{ secrets.AWS_SECRET_ARN }}
           AWS_LOGGING_ROLE_ARN: ${{ secrets.AWS_LOGGING_ROLE_ARN }}
+          AWS_DEPLOYMENT_ACCOUNT_IDS: ${{ secrets.AWS_DEPLOYMENT_ACCOUNT_IDS }}
         run: make testacc
